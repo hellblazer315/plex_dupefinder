@@ -49,10 +49,9 @@ def test_csv_starts_with_what_helps_to_decide(pair):
     pair.dry("--csv", str(pair.dir / "out.csv"))
     with open(pair.dir / "out.csv", encoding="utf-8-sig", newline="") as fp:
         rows = list(csv.DictReader(fp))
-    assert list(rows[0])[:11] == ["server_group", "servers", "library", "title", "outcome", "action", "reason",
-                                  "review_reason", "file", "arr_custom_format_score", "dupefinder_score"]
-    assert rows[0]["review_reason"] == ""
+    assert list(rows[0])[:10] == ["server_group", "servers", "library", "title", "outcome", "action", "reason",
+                                  "file", "arr_custom_format_score", "dupefinder_score"]
     # JSON has the same names in the same order, apart from the readable copies of exact values
     assert list(pair.files[0]) == [c for c in rows[0] if c in pair.files[0]]
     assert set(rows[0]) - set(pair.files[0]) - set(pair.report["titles"][0]) == {
-        "server_group", "review_reason", "duration_min", "bitrate_mbps", "size_gb"}
+        "server_group", "duration_min", "bitrate_mbps", "size_gb"}
