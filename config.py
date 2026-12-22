@@ -45,6 +45,7 @@ base_config = {
         },
         'CONFLICTS': {  # How copies are compared, and what is left for review
             'ALWAYS_KEEP_TRACKED': False,  # Keep the file Radarr/Sonarr tracks even if another copy looks better
+            'IMPORT_KEPT_FILE': False,  # With --apply: import the kept file into Radarr/Sonarr before the tracked one is deleted
             'UNTRACKED_USES_SCORE': False,  # Titles Radarr/Sonarr has no file for: use the dupefinder score instead of review
             'REVIEW_BITRATE_RATIO': 2,  # Review if a removed copy has more than this many times the kept bitrate (0 = off)
             'REVIEW_SURROUND_LOSS': True,  # Review if surround sound would be removed and stereo kept

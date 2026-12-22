@@ -798,20 +798,50 @@ def check_copies(item, parts, needed):
     return None
 
 
-def tracked_note(parts, clients):
-    """Mark the copy Sonarr/Radarr tracks. Returns a warning if it is about to go. May raise ArrError."""
+def hand_over_tracking(parts, check, clients, rescans):
+    """
+    Mark the copy Sonarr/Radarr tracks. If it is about to be deleted, import the kept copy first
+    (IMPORT_KEPT_FILE) or return a warning. Raises ArrError if the title should be left alone.
+    """
     client = clients.get(next(iter(parts.values()))['media_type'])
     if not client:
         return None
-    _, tracked = client.lookup(next(iter(parts.values())))
+    owner, tracked = client.lookup(next(iter(parts.values())))
     name = os.path.basename(tracked['relativePath']) if tracked else None
     for info in parts.values():
         info['arr_tracked'] = bool(name) and any(os.path.basename(f) == name for f in info['file'])
-    return "%s tracks this file and may download the title again" % client.kind
+    if not any(parts[i]['arr_tracked'] for i in check['delete']):
+        return None
+    if not cfg['SCORING']['CONFLICTS']['IMPORT_KEPT_FILE']:
+        return "%s tracks this file and may download the title again" % client.kind
+    if len(check['keep']) != 1:
+        raise ArrError("more than one copy is marked keep, so it is not clear which one %s should track" % client.kind)
+    kept = parts[check['keep'][0]]
+    if cfg['RUNTIME']['DRY_RUN']:
+        client.import_candidate(kept, owner, tracked)
+        return "would import the kept file into %s first" % client.kind
+    client.import_file(kept, owner, tracked)
+    rescans.add((client, owner['id']))
+    for info in parts.values():
+        info['arr_tracked'] = info is kept
+    return "imported the kept file into %s" % client.kind
 
 
 def apply_plan(plan, queue, plex_items, clients, report):
     """Delete what an edited report says. A title with any problem is left alone completely."""
+    rescans = set()  # (client, series or movie id) whose tracked file was replaced
+    try:
+        apply_titles(plan, queue, plex_items, clients, report, rescans)
+    finally:
+        for client, title_id in rescans:
+            try:
+                client.rescan(title_id)
+            except ArrError as e:
+                print("⚠️ Rescan it in %s yourself: %s" % (client.kind, e))
+
+
+def apply_titles(plan, queue, plex_items, clients, report, rescans):
+    """Go through the titles of apply_plan."""
     titles = {key: parts for key, (_, _, parts) in queue.items()}
     checks = {key: plan.title(parts) for key, parts in titles.items()}
     verified = {}  # Plex key -> problem or None; each title is checked again once
@@ -848,10 +878,10 @@ def apply_plan(plan, queue, plex_items, clients, report):
         found.update(copy_key(parts[i]['file']) for i in check['delete'])
         print("\n%s" % title)
         problem = problem_with(key)
-        warning = None
+        note = None
         if not problem:
             try:
-                warning = tracked_note(parts, clients)
+                note = hand_over_tracking(parts, check, clients, rescans)
             except ArrError as e:
                 problem = str(e)
         if problem:
@@ -862,9 +892,9 @@ def apply_plan(plan, queue, plex_items, clients, report):
             continue
         applied += 1
         reason = "from the edited report"
-        if warning and any(parts[i]['arr_tracked'] for i in check['delete']):
-            print("⚠️ %s" % warning)
-            reason += "; " + warning
+        if note:
+            print("ℹ️ %s" % note)
+            reason += "; " + note
         actions = {}
         write_decision(title=title)
         for media_id in check['keep']:

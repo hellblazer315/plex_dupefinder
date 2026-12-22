@@ -5,10 +5,9 @@ Decide which copy to keep. Anything that is not clear-cut goes to review.
 import os
 import re
 
-from arr import ArrError
+from arr import ArrError, episode_span
 
 CODECS = {"x264": "h264", "avc": "h264", "x265": "hevc", "h265": "hevc"}
-EPISODES = re.compile(r"s(\d{1,3})((?:[ ._-]*e\d{1,4})+(?:-\d{1,4}(?!\d|p))?)", re.I)
 TITLE_ID = re.compile(r"[\[{(](tmdb|tvdb|imdb)(?:id)?[-=](tt\d+|\d+)[\]})]", re.I)
 YEAR = re.compile(r"[(\[]((?:19|20)\d\d)[)\]]")
 SEASON_FOLDER = re.compile(r"(season|series|specials|s\d)", re.I)
@@ -33,15 +32,6 @@ def resolution_tier(part):
 def source_rank(quality, ranks):
     quality = (quality or "").lower().replace("-", "")
     return max((rank for name, rank in ranks.items() if name in quality), default=None)
-
-
-def episode_span(path):
-    """Episodes named in a file, e.g. S01E01-E03 -> (1, 1, 3)."""
-    match = EPISODES.search(os.path.basename(path))
-    if not match:
-        return None
-    numbers = [int(n) for n in re.findall(r"\d+", match[2])]
-    return int(match[1]), min(numbers), max(numbers)
 
 
 def title_labels(path):

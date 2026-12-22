@@ -33,6 +33,7 @@
     },
     "CONFLICTS": {
       "ALWAYS_KEEP_TRACKED": false,
+      "IMPORT_KEPT_FILE": false,
       "UNTRACKED_USES_SCORE": false,
       "REVIEW_BITRATE_RATIO": 2,
       "REVIEW_SURROUND_LOSS": true,
