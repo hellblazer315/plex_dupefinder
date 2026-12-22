@@ -21,6 +21,7 @@ except ImportError:  # Windows
 from config import cfg
 from arr import ArrClient, ArrError
 from conflicts import decide_by_score, decide_with_arr, keep
+from plan import Plan, PlanError, copy_key, plan_servers, read_plan, related_titles
 from report import Report
 from servers import run_servers, select_server, server_names
 
@@ -70,10 +71,16 @@ parser.add_argument('--delete', action='store_true', help='Really delete files. 
 parser.add_argument('--auto', action='store_true', help='Decide without prompting. Temporarily sets AUTO_DELETE; does not allow deletions by itself.')
 parser.add_argument('--csv', nargs='?', const='', metavar='PATH', help='Write a CSV report, by default to reports/<time>.csv.')
 parser.add_argument('--json', nargs='?', const='', metavar='PATH', help='Write a JSON report, by default to reports/<time>.json.')
+parser.add_argument('--apply', metavar='PATH', help='Carry out the actions in an edited CSV or JSON report instead of deciding. Only a preview without --delete.')
+parser.add_argument('--only-edited', action='store_true', help='With --apply: only delete rows marked "delete", not the "would_delete" rows the tool wrote.')
 parser.add_argument('--server', action='append', metavar='NAME', help='Only use this server from PLEX > SERVERS. Can be repeated. Default: all of them.')
 parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)  # started by run_servers, which holds the lock
 # Parse the arguments
 args = parser.parse_args()
+if args.only_edited and not args.apply:
+    parser.error('--only-edited needs --apply')
+if args.apply and args.skip_other_dupes:
+    parser.error('--apply cannot be combined with --skip-other-dupes')
 if not args.child:
     print(BANNER)
     print("Initialized")
@@ -86,6 +93,11 @@ if args.auto:
     cfg['RUNTIME']['AUTO_DELETE'] = True
 if args.skip_other_dupes:
     cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
+if args.apply:
+    if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
+        sys.exit("--apply cannot be used while FIND_DUPLICATE_FILEPATHS_ONLY is on in config.json")
+    # The file decides: no prompts, and none of the cleanup steps
+    cfg['RUNTIME'].update(AUTO_DELETE=True, SKIP_OTHER_DUPES=False, FIND_UNAVAILABLE=False, FIND_EXTRA_TS=False)
 
 # Runs must not overlap. The lock is next to the script, so containers sharing the folder
 # see it too. It is released when the script exits.
@@ -107,6 +119,16 @@ unknown = [name for name in args.server or [] if name not in all_servers]
 if unknown:
     sys.exit("Unknown server: %s. In config.json: %s" % (", ".join(unknown), ", ".join(all_servers) or "no SERVERS"))
 servers = [args.server[-1]] if args.child else [n for n in all_servers if not args.server or n in args.server]
+plan_rows = None
+if args.apply:
+    try:
+        plan_rows = read_plan(args.apply)
+        if not args.child:
+            servers = plan_servers(plan_rows, all_servers, args.server)
+            if all_servers and not servers:
+                raise PlanError("it has nothing for the chosen server")
+    except PlanError as e:
+        sys.exit("Cannot use %s: %s" % (args.apply, e))
 if len(servers) > 1:
     unattended = cfg['RUNTIME']['AUTO_DELETE'] or cfg['RUNTIME']['SKIP_OTHER_DUPES']
     sys.exit(run_servers(servers, cfg['RUNTIME']['DRY_RUN'] and unattended, run_lock if fcntl else None))
@@ -758,6 +780,111 @@ def choose_copy(title, parts, clients):
     return None
 
 
+def check_copies(item, parts, needed):
+    """Ask Plex to look at the files of a title again. Returns what is wrong, or None."""
+    try:
+        item.reload(timeout=90)
+    except Exception:
+        log.exception("Could not check %r again", item.title, extra=log_tz)
+        return "Plex could not check the files"
+    now = {media.id: media for media in item.media}
+    for media_id in needed:
+        media = now.get(media_id)
+        if not media or [p.file for p in media.parts] != parts[media_id]['file'] \
+                or sum(p.size or 0 for p in media.parts) != parts[media_id]['file_size']:
+            return "the copies changed during this run"
+        if any(getattr(p, 'exists', None) is False or getattr(p, 'accessible', None) is False for p in media.parts):
+            return "a file is missing or cannot be read"
+    return None
+
+
+def tracked_note(parts, clients):
+    """Mark the copy Sonarr/Radarr tracks. Returns a warning if it is about to go. May raise ArrError."""
+    client = clients.get(next(iter(parts.values()))['media_type'])
+    if not client:
+        return None
+    _, tracked = client.lookup(next(iter(parts.values())))
+    name = os.path.basename(tracked['relativePath']) if tracked else None
+    for info in parts.values():
+        info['arr_tracked'] = bool(name) and any(os.path.basename(f) == name for f in info['file'])
+    return "%s tracks this file and may download the title again" % client.kind
+
+
+def apply_plan(plan, queue, plex_items, clients, report):
+    """Delete what an edited report says. A title with any problem is left alone completely."""
+    titles = {key: parts for key, (_, _, parts) in queue.items()}
+    checks = {key: plan.title(parts) for key, parts in titles.items()}
+    verified = {}  # Plex key -> problem or None; each title is checked again once
+    found = set()
+    applied = refused = 0
+
+    def verify(key):
+        if key not in verified:
+            check = checks[key]
+            verified[key] = check['problem'] or (
+                check_copies(plex_items[key], titles[key], check['keep'] + check['delete'])
+                if check['keep'] else "no copy is marked keep")
+        return verified[key]
+
+    def problem_with(key):
+        if checks[key]['problem']:
+            return checks[key]['problem']
+        if any(is_skip_list(titles[key][i]['file']) for i in checks[key]['delete']):
+            return "in SKIP_LIST"
+        related = related_titles(key, titles, checks[key]['delete'], checks[key]['keep'])
+        if related is None:
+            return "a file to delete also holds an episode that has no other copy"
+        if verify(key):
+            return verify(key)
+        for other in related:
+            if verify(other):
+                return "a file to delete also holds %s: %s" % (queue[other][1], verify(other))
+        return None
+
+    for key, (section, title, parts) in queue.items():
+        check = checks[key]
+        if not check['delete']:
+            continue
+        found.update(copy_key(parts[i]['file']) for i in check['delete'])
+        print("\n%s" % title)
+        problem = problem_with(key)
+        warning = None
+        if not problem:
+            try:
+                warning = tracked_note(parts, clients)
+            except ArrError as e:
+                problem = str(e)
+        if problem:
+            refused += 1
+            print("🔎 Not applied: %s" % problem)
+            log.info("Not applied: %r - %s", title, problem, extra=log_tz)
+            report.add(section, title, parts, 'not_applied', problem, {i: 'skipped' for i in parts})
+            continue
+        applied += 1
+        reason = "from the edited report"
+        if warning and any(parts[i]['arr_tracked'] for i in check['delete']):
+            print("⚠️ %s" % warning)
+            reason += "; " + warning
+        actions = {}
+        write_decision(title=title)
+        for media_id in check['keep']:
+            print("✅ Keeping %s 🆔%d" % (parts[media_id]['file_short'], media_id))
+            write_decision(keeping=parts[media_id])
+            actions[media_id] = 'keep'
+        try:
+            for media_id in check['delete']:
+                print("❌ Removing %s 🆔%d" % (parts[media_id]['file_short'], media_id))
+                actions[media_id] = remove_part(media_id, parts[media_id])
+        finally:
+            report.add(section, title, parts, 'resolved', reason, {i: actions.get(i, 'skipped') for i in parts})
+
+    gone = {copy: title for copy, title in plan.deletions().items() if copy not in found}
+    for copy, title in gone.items():
+        print("🔎 Not applied, no longer a duplicate in Plex: %s - %s" % (title, copy))
+    print("\nFrom the edited report: %d titles applied, %d not applied, %d files no longer listed as duplicates."
+          % (applied, refused, len(gone)))
+
+
 ############################################################
 # MAIN
 # Entry point for the script. Handles library section iteration, scoring, deletion logic,
@@ -779,8 +906,11 @@ if __name__ == "__main__":
 
     report = Report(cfg['RUNTIME']['DRY_RUN'], cfg['PLEX']['LIBRARIES'],
                     report_path(args.csv, 'csv'), report_path(args.json, 'json'), server_name)
+    if args.apply and any(p and os.path.realpath(p) == os.path.realpath(args.apply) for p in report.paths.values()):
+        sys.exit("Stopping: the new report would overwrite %s" % args.apply)
 
     process_later = {} # Queue of media items to decide on after scanning, by Plex key
+    plex_items = {}  # The Plex items themselves, to check them again before --apply deletes
 
     # Process Sections/Libraries
     print("Finding dupes...")
@@ -854,6 +984,7 @@ if __name__ == "__main__":
             # If more than one file remains, add it to the queue for later processing
             if len(parts) > 1:
                 process_later[item.key] = (section, title, parts)
+                plex_items[item.key] = item
             else:
                 # If only one file remains, skip it
                 log.info("No duplicates after ignoring optimized versions for : %r", item.title, extra=log_tz)
@@ -874,7 +1005,9 @@ if __name__ == "__main__":
 
     completed = False
     try:
-        for section, item, parts in process_later.values():
+        if args.apply:
+            apply_plan(Plan(plan_rows, server_name, args.only_edited), process_later, plex_items, arr_clients, report)
+        for section, item, parts in [] if args.apply else process_later.values():
             # Copies removed by the two cleanup steps must not be considered again below
             removed = {}
 
