@@ -126,3 +126,47 @@ def test_path_in_sonarr(plex, folder, expected):
     else:
         with pytest.raises(ArrError):
             ArrClient._own_path(plex, folder)
+
+
+@pytest.fixture
+def better(world):
+    """Sonarr tracks copy 1, but copy 2 has the better score."""
+    first, second = media(1, "Show S01E01 [WEBDL-1080p]-EDITH.mkv"), media(2, OLD)
+    world.items = [episode(first, second)]
+    world.track(first)
+    return world
+
+
+def test_automatic_run_imports_the_better_copy_first(better):
+    assert better.dry(rules=IMPORT) == {1: "would_delete", 2: "keep"} and better.calls == []
+    assert "score (1700 vs 0); would import the kept file into sonarr first" in better.report["titles"][0]["reason"]
+    assert better.live(rules=IMPORT) == [1]
+    assert [c[1] if c[0] == "DELETE" else c[1]["name"] for c in better.calls] == ["ManualImport", 1, "RescanSeries"]
+    assert {f["plex_media_id"]: f["arr_tracked"] for f in better.files} == {1: False, 2: True}
+
+
+def test_automatic_run_leaves_it_for_review_by_default(better):
+    assert better.live() == [] and better.calls == [] and "import it into sonarr before" in better.output
+
+
+def test_automatic_run_with_a_doubtful_import(better):
+    better.candidate = {"size": 1}
+    for run in (better.dry, better.live):
+        assert not run(rules=IMPORT) or better.actions == {1: "review", 2: "review"}
+        assert "cannot be imported: sonarr does not see the kept file" in better.report["titles"][0]["reason"]
+    assert better.calls == [] and [f["recommended_keep"] for f in better.files] == [False, True]
+
+
+@pytest.mark.parametrize("change", [{"obeys": False}, {"fail": {"command": 500}}])
+def test_automatic_run_with_a_failed_import_deletes_nothing(better, change):
+    vars(better).update(change)
+    assert better.live(rules=IMPORT) == [] and better.actions == {1: "review", 2: "review"}
+
+
+def test_automatic_run_does_not_import_when_the_tracked_file_is_skipped(better):
+    assert better.live(rules=IMPORT, SKIP_LIST=["EDITH"]) == [] and better.calls == []
+
+
+def test_automatic_run_without_sonarr_imports_nothing(better):
+    better.live(arr=False, rules=IMPORT)
+    assert all(kind == "DELETE" for kind, _ in better.calls)

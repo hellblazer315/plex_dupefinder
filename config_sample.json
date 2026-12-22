@@ -38,7 +38,7 @@
       "REVIEW_BITRATE_RATIO": 2,
       "REVIEW_SURROUND_LOSS": true,
       "RUNTIME_TOLERANCE_SECONDS": 60,
-      "RUNTIME_TOLERANCE_PERCENT": 3,
+      "RUNTIME_TOLERANCE_PERCENT": 7,
       "BITRATE_MARGIN_PERCENT": 25,
       "SOURCE_RANKS": {"remux": 5, "bluray": 4, "web": 3, "hdtv": 2, "dvd": 1, "sdtv": 1},
       "UNKNOWN_GROUP_FORMATS": ["No-RlsGroup"],

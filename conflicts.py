@@ -83,8 +83,22 @@ def safety_issue(parts, rules):
         return "runtime unknown"
     if max(durations) - min(durations) > max(
             rules["RUNTIME_TOLERANCE_SECONDS"] * 1000, rules["RUNTIME_TOLERANCE_PERCENT"] / 100 * max(durations)):
-        return "runtimes differ"
+        return runtime_difference(durations)
     return None
+
+
+def runtime_difference(durations):
+    longest, shortest = max(durations), min(durations)
+    return "runtimes differ by %.1f%% (%.1f vs %.1f min)" % (
+        100 * (longest - shortest) / longest, longest / 60000, shortest / 60000)
+
+
+def runtime_note(parts, rules):
+    """Mention an accepted difference that is more than a matter of seconds."""
+    durations = [i["video_duration"] for i in parts.values()]
+    if max(durations) - min(durations) <= rules["RUNTIME_TOLERANCE_SECONDS"] * 1000:
+        return ""
+    return "; " + runtime_difference(durations)
 
 
 def quality_loss(kept, removed, rules):
@@ -101,7 +115,7 @@ def keep_unless_loss(media_id, reason, parts, rules):
     for other, info in parts.items():
         loss = quality_loss(parts[media_id], info, rules) if other != media_id else None
         if loss:
-            return review("%s (kept copy: %s)" % (loss, reason))
+            return review("%s (kept copy: %s)" % (loss, reason), media_id)
     return keep(media_id, reason)
 
 
@@ -122,43 +136,81 @@ def technical_signals(a, b, rules):
     return signals
 
 
-def compare(tracked, other, rules):
-    """Return (verdict, reason); verdict is 'tracked', 'other' or 'unclear'."""
-    tier_t, tier_o = resolution_tier(tracked), resolution_tier(other)
-    if not tier_t or not tier_o:
+def compare(first, other, rules):
+    """Return (verdict, reason); verdict is 'first', 'other' or 'unclear'. Without a real difference it is 'first'."""
+    tier_f, tier_o = resolution_tier(first), resolution_tier(other)
+    if not tier_f or not tier_o:
         return "unclear", "resolution unknown"
-    rate_t, rate_o = tracked["rating"], other["rating"]
-    score_t, score_o = rate_t["custom_format_score"], rate_o["custom_format_score"]
-    groups_known = rate_t["group_known"] and rate_o["group_known"]
-
-    if tier_t != tier_o:
-        winner = "tracked" if tier_t > tier_o else "other"
-        if groups_known and score_t != score_o and (score_t > score_o) != (tier_t > tier_o):
-            return "unclear", "resolution and custom format score disagree"
-        return winner, "higher resolution (%dp vs %dp)" % (max(tier_t, tier_o), min(tier_t, tier_o))
-
-    if groups_known and score_t != score_o:
-        return ("tracked" if score_t > score_o else "other",
-                "higher custom format score (%d vs %d)" % (max(score_t, score_o), min(score_t, score_o)))
-
-    # Scores tie, or a group is unknown. A penalty that is left still counts as evidence.
-    signals = technical_signals(tracked, other, rules)
-    if not groups_known and (score_t < 0) != (score_o < 0):
-        signals["unwanted format"] = -1 if score_t < 0 else 1
+    rate_f, rate_o = first["rating"], other["rating"]
+    score_f, score_o = rate_f["custom_format_score"], rate_o["custom_format_score"]
+    groups_known = rate_f["group_known"] and rate_o["group_known"]
     note = "" if groups_known else "; release group unknown"
+
+    # A negative score marks a release as unwanted, whatever its resolution
+    if (score_f < 0) != (score_o < 0):
+        return ("other" if score_f < 0 else "first",
+                "custom format score is not negative (%d vs %d)%s" % (max(score_f, score_o), min(score_f, score_o), note))
+
+    if tier_f != tier_o:
+        if groups_known and score_f < 0 and score_f != score_o and (score_f > score_o) != (tier_f > tier_o):
+            return "unclear", "resolution and custom format score disagree, and both scores are negative"
+        return ("first" if tier_f > tier_o else "other",
+                "higher resolution (%dp vs %dp)" % (max(tier_f, tier_o), min(tier_f, tier_o)))
+
+    if groups_known and score_f != score_o:
+        return ("first" if score_f > score_o else "other",
+                "higher custom format score (%d vs %d)" % (max(score_f, score_o), min(score_f, score_o)))
+
+    # Scores tie, or a group is unknown
+    signals = technical_signals(first, other, rules)
     if not signals:
-        return "tracked", "no meaningful difference, keeping the tracked file" + note
+        return "first", "no meaningful difference" + note
     names = ", ".join(sorted(signals))
-    if len(set(signals.values())) > 1:
-        return "unclear", "mixed evidence (%s)%s" % (names, note)
-    return ("tracked" if 1 in signals.values() else "other"), "better %s%s" % (names, note)
+    if len(set(signals.values())) == 1:
+        return "first" if 1 in signals.values() else "other", "better %s%s" % (names, note)
+    if first["score"] == other["score"]:
+        return "unclear", "mixed evidence (%s) and tied dupefinder scores%s" % (names, note)
+    return ("first" if first["score"] > other["score"] else "other",
+            "mixed evidence (%s), higher dupefinder score (%d vs %d)%s" % (
+                names, max(first["score"], other["score"]), min(first["score"], other["score"]), note))
+
+
+def best_copy(parts, tracked_id, rules):
+    """
+    Find the copy that wins against every other one. Returns (id or None, reason).
+    The tracked copy also wins when there is no real difference; any other copy must be better than it.
+    """
+    others = [i for i in parts if i != tracked_id]
+    against_tracked = {i: compare(parts[tracked_id], parts[i], rules) for i in others}
+    if all(verdict == "first" for verdict, _ in against_tracked.values()):
+        return tracked_id, "; ".join(dict.fromkeys(reason for _, reason in against_tracked.values()))
+    for i in sorted((i for i in others if against_tracked[i][0] == "other"), key=lambda i: -parts[i]["score"]):
+        if all(compare(parts[i], parts[o], rules)[0] == "first" for o in others if o != i):
+            return i, against_tracked[i][1]
+    unclear = [reason for verdict, reason in against_tracked.values() if verdict == "unclear"]
+    return None, unclear[0] if unclear else "several copies are better than the tracked one, but none is the best"
+
+
+def mark_tracked(parts, tracked_file):
+    """
+    Set 'arr_tracked' on each part and return the ids of the copies that match the tracked file.
+    They match by name, and by size too when several have that name.
+    """
+    name = os.path.basename(tracked_file["relativePath"]) if tracked_file else None
+    found = [i for i, info in parts.items() if name and any(os.path.basename(f) == name for f in info["file"])]
+    if len(found) > 1:
+        same_size = [i for i in found if parts[i]["file_size"] == tracked_file.get("size")]
+        found = same_size if len(same_size) == 1 else found
+    for i, info in parts.items():
+        info["arr_tracked"] = i in found
+    return found
 
 
 def decide_with_arr(parts, client, rules):
     """
     Pick the copy to keep. Adds 'rating' and 'arr_tracked' to each part.
-    A file Sonarr/Radarr tracks is never picked for removal: if another copy is
-    better, that is a review item, because it has to be imported there first.
+    If a copy that Sonarr/Radarr does not track is better, it is only picked with IMPORT_KEPT_FILE:
+    the caller then has to import it before the tracked one is removed.
     """
     try:
         title, tracked_file = client.lookup(next(iter(parts.values())))
@@ -166,10 +218,8 @@ def decide_with_arr(parts, client, rules):
             return decide_by_score(parts, rules)
         if not title:
             return review("title not found in %s" % client.kind)
-        tracked_name = os.path.basename(tracked_file["relativePath"]) if tracked_file else None
+        tracked = mark_tracked(parts, tracked_file)
         for info in parts.values():
-            info["arr_tracked"] = bool(tracked_name) and any(
-                os.path.basename(f) == tracked_name for f in info["file"])
             info["rating"] = client.rate(info["file"][0], title,
                                          tracked_file if info["arr_tracked"] else None)
     except ArrError as e:
@@ -180,7 +230,6 @@ def decide_with_arr(parts, client, rules):
         return review(issue)
     if not tracked_file:
         return review("%s has no file for this title" % client.kind)
-    tracked = [media_id for media_id, info in parts.items() if info["arr_tracked"]]
     if len(tracked) != 1:
         return review("the file %s tracks is not among the copies" % client.kind if not tracked
                       else "more than one copy matches the file %s tracks" % client.kind)
@@ -190,16 +239,14 @@ def decide_with_arr(parts, client, rules):
     if rules["ALWAYS_KEEP_TRACKED"]:
         return keep(tracked_id, "tracked by %s" % client.kind)
 
-    verdicts = {i: compare(parts[tracked_id], info, rules) for i, info in parts.items() if i != tracked_id}
-    better = [i for i, (verdict, _) in verdicts.items() if verdict == "other"]
-    if better:
+    best, reason = best_copy(parts, tracked_id, rules)
+    if not best:
+        return review(reason)
+    reason += runtime_note(parts, rules)
+    if best != tracked_id and not rules["IMPORT_KEPT_FILE"]:
         return review("untracked file looks better: %s; import it into %s before removing the other"
-                      % (verdicts[better[0]][1], client.kind), better[0] if len(better) == 1 else None)
-    unclear = [reason for verdict, reason in verdicts.values() if verdict == "unclear"]
-    if unclear:
-        return review(unclear[0])
-    reason = "; ".join(dict.fromkeys(reason for _, reason in verdicts.values()))
-    return keep_unless_loss(tracked_id, reason, parts, rules)
+                      % (reason, client.kind), best)
+    return keep_unless_loss(best, reason, parts, rules)
 
 
 def decide_by_score(parts, rules):
@@ -210,4 +257,4 @@ def decide_by_score(parts, rules):
     ranked = sorted(parts, key=lambda i: parts[i]["score"], reverse=True)
     if parts[ranked[0]]["score"] == parts[ranked[1]]["score"]:
         return review("scores are tied")
-    return keep_unless_loss(ranked[0], "highest dupefinder score", parts, rules)
+    return keep_unless_loss(ranked[0], "highest dupefinder score" + runtime_note(parts, rules), parts, rules)

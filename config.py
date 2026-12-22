@@ -45,12 +45,12 @@ base_config = {
         },
         'CONFLICTS': {  # How copies are compared, and what is left for review
             'ALWAYS_KEEP_TRACKED': False,  # Keep the file Radarr/Sonarr tracks even if another copy looks better
-            'IMPORT_KEPT_FILE': False,  # With --apply: import the kept file into Radarr/Sonarr before the tracked one is deleted
+            'IMPORT_KEPT_FILE': False,  # If another copy than the tracked one is kept, import it into Radarr/Sonarr first
             'UNTRACKED_USES_SCORE': False,  # Titles Radarr/Sonarr has no file for: use the dupefinder score instead of review
             'REVIEW_BITRATE_RATIO': 2,  # Review if a removed copy has more than this many times the kept bitrate (0 = off)
             'REVIEW_SURROUND_LOSS': True,  # Review if surround sound would be removed and stereo kept
             'RUNTIME_TOLERANCE_SECONDS': 60,  # Review if runtimes differ by more than the larger of these two
-            'RUNTIME_TOLERANCE_PERCENT': 3,
+            'RUNTIME_TOLERANCE_PERCENT': 7,
             'BITRATE_MARGIN_PERCENT': 25,  # Smaller bitrate differences count as a tie
             'SOURCE_RANKS': {'remux': 5, 'bluray': 4, 'web': 3, 'hdtv': 2, 'dvd': 1, 'sdtv': 1},  # Higher is better
             'UNKNOWN_GROUP_FORMATS': ['No-RlsGroup'],  # Custom formats that only mean "no release group found"

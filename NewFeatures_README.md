@@ -78,9 +78,9 @@ If Radarr/Sonarr is enabled and tracks a file you delete, you get a warning, bec
 
 ### Importing the kept file into Radarr/Sonarr
 
-Set `IMPORT_KEPT_FILE` to `true` under `SCORING` > `CONFLICTS` to have the copy you keep imported first. The other copy is only deleted once Radarr/Sonarr confirms that it tracks the kept one, and the title is rescanned afterwards. If anything is unclear or fails, nothing is deleted. The preview shows which imports would be made.
+Set `IMPORT_KEPT_FILE` to `true` under `SCORING` > `CONFLICTS` to have the copy you keep imported first. The other copy is only deleted once Radarr/Sonarr confirms that it tracks the kept one, and the title is rescanned afterwards. If anything is unclear or fails, nothing is deleted. A dry run asks Radarr/Sonarr whether it can import the file, without changing anything, and shows which imports would be made.
 
-- This is the only setting that lets the tool change something in Radarr/Sonarr. It is off by default, and only used by `--apply`.
+- This is the only setting that lets the tool change something in Radarr/Sonarr. It is off by default. When it is on, it is used by `--apply`, automatic runs and prompts alike.
 - The kept file must be in the title's own folder. From anywhere else, Radarr/Sonarr would treat it as a new download and delete the tracked file itself.
 - Exactly one copy of the title must be marked `keep`.
 - Your choice wins, even if Radarr/Sonarr does not see the kept file as an upgrade. If the title is monitored, it may still replace the file later with one it prefers.
@@ -190,21 +190,25 @@ Added support to use Radarr and/or Sonarr as the file selector. This is most use
 
 When the `RADARR` or `SONARR` setting has the **enabled** option set to `true`, Plex Dupefinder will use the configured **url** and **api_key** to query Radarr or Sonarr for which file it has imported for a given movie or episode.
 
-With `AUTO_DELETE` or `--auto`, the tracked file is kept and another copy is removed only when the tracked file is at least as good. Copies are compared in this order:
+With `AUTO_DELETE` or `--auto`, the best copy is kept, and the tracked file when there is no real difference. Copies are compared in this order:
 
-1. **Resolution**, from Plex.
-2. **Custom format score**, using the title's own quality profile, when the release group of both copies is known.
-3. **Source, bitrate within the same codec, and audio channels**, when scores tie or a group is unknown.
+1. **Negative custom format score.** A copy at 0 or higher beats one below 0, whatever the resolution.
+2. **Resolution**, from Plex.
+3. **Custom format score**, using the title's own quality profile, when the release group of both copies is known.
+4. **Source, bitrate within the same codec, and audio channels**, when scores tie or a group is unknown.
+5. **Dupefinder score**, when those three disagree.
+
+If the best copy is not the tracked one, what happens depends on [`IMPORT_KEPT_FILE`](#importing-the-kept-file-into-radarrsonarr). When it is on, the copy is imported first. When it is off, the title goes to review.
 
 A missing release group counts as unknown, not bad: the `No-RlsGroup` penalty is ignored. Groups in older names such as `[WEBDL-1080p, NTb].mkv` are recovered for scoring. This happens in memory only: no file is renamed, and nothing is changed in Radarr or Sonarr.
 
 Nothing is removed, and the title is marked for review, when:
 
 - Radarr/Sonarr returns an error, does not know the title, or tracks a file that is not among the copies
-- the untracked copy looks better (import it into Radarr/Sonarr first, or it may download the title again)
-- the evidence is mixed
+- the untracked copy looks better, and `IMPORT_KEPT_FILE` is off or Radarr/Sonarr cannot import that copy. Deleting the tracked file could make it download the title again
+- the dupefinder scores are tied when they have to decide, or both custom format scores are negative and disagree with the resolution
 - the folder names carry different IDs or years, such as `{tmdb-259453}` and `{tmdb-3597}`. Plex has probably matched one of them to the wrong title; use Split Apart, then Fix Match
-- runtimes differ, the files cover different episodes, or they may be one file reached by two paths
+- runtimes differ by more than 7%, the files cover different episodes, or they may be one file reached by two paths
 - a removed copy has more than twice the bitrate of the kept one, or has surround sound while the kept one is stereo
 
 Without Radarr/Sonarr, the highest dupefinder score is kept. The last three checks still apply, and tied scores go to review. Radarr and Sonarr are optional, and off by default.
@@ -218,11 +222,11 @@ These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.j
 | Setting | Default | Meaning |
 |---|---|---|
 | `ALWAYS_KEEP_TRACKED` | `false` | Always keep the file Radarr/Sonarr tracks, even if another copy looks better. Copies that may not be interchangeable (different runtimes, episodes or folder IDs, or possibly the same file) still go to review |
-| `IMPORT_KEPT_FILE` | `false` | With `--apply`: import the kept file into Radarr/Sonarr before the tracked one is deleted. See [Applying an Edited Report](#applying-an-edited-report) |
+| `IMPORT_KEPT_FILE` | `false` | If another copy than the tracked one is kept, import it into Radarr/Sonarr before the tracked one is deleted. See [Importing the kept file](#importing-the-kept-file-into-radarrsonarr) |
 | `UNTRACKED_USES_SCORE` | `false` | For titles Radarr/Sonarr has no file for, use the dupefinder score instead of review |
 | `REVIEW_BITRATE_RATIO` | `2` | Review if a removed copy has more than this many times the kept bitrate. `0` turns it off |
 | `REVIEW_SURROUND_LOSS` | `true` | Review if surround sound would be removed and stereo kept |
-| `RUNTIME_TOLERANCE_SECONDS`, `RUNTIME_TOLERANCE_PERCENT` | `60`, `3` | Review if runtimes differ by more than the larger of the two |
+| `RUNTIME_TOLERANCE_SECONDS`, `RUNTIME_TOLERANCE_PERCENT` | `60`, `7` | Review if runtimes differ by more than the larger of the two. Small differences are often just the credits |
 | `BITRATE_MARGIN_PERCENT` | `25` | Smaller bitrate differences count as a tie |
 | `SOURCE_RANKS` | Remux > Bluray > WEB > HDTV > DVD/SDTV | Higher is better. Give two sources the same number to treat them as equal |
 | `UNKNOWN_GROUP_FORMATS` | `No-RlsGroup` | Your custom formats that only mean "no release group found" |
@@ -234,6 +238,6 @@ These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.j
 - **Automatic setups stop deleting until you add `--delete`.** Before, `AUTO_DELETE` with `DRY_RUN` off was enough.
 - The first run adds the new settings to `config.json` and stops, so you can check them. Run it again to continue.
 - More titles go to review instead of being decided automatically, with or without Radarr/Sonarr. Among them are tied scores, copies with the same name and size, copies whose folder names carry different IDs or years, and copies with different runtimes.
-- If the file Radarr/Sonarr tracks is not the better copy, the title goes to review. Set `ALWAYS_KEEP_TRACKED` to `true` to keep the tracked file as before.
+- If the file Radarr/Sonarr tracks is not the better copy, the title goes to review, or the better copy is imported first with `IMPORT_KEPT_FILE`. Set `ALWAYS_KEEP_TRACKED` to `true` to keep the tracked file as before.
 - Titles Radarr/Sonarr has no file for now go to review. Set `UNTRACKED_USES_SCORE` to `true` to score them as before.
 - `docker run` still runs the tool once and exits. The new `docker-compose.yml` keeps a container up instead. Inside the image the command is now `dupefinder`, not `/plex_dupefinder`. See [Dockerfile_README.md](Dockerfile_README.md).
