@@ -1,0 +1,134 @@
+"""Runs the real script against fake Plex, Sonarr and Radarr servers. No network needed."""
+import contextlib
+import io
+import json
+import os
+import runpy
+import shutil
+import sys
+from pathlib import Path
+from types import SimpleNamespace as NS
+from unittest import mock
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+GB = 1024 ** 3
+GOOD, PLAIN = "Show S01E01 [WEBDL-1080p]-NTb.mkv", "Show S01E01 [WEBDL-1080p]-EDITH.mkv"
+
+
+def media(id, name, size=2 * GB, bitrate=5000, width=1920, height=1080, codec="h264",
+          channels=6, duration=2400000, exists=True, folder="Season 01"):
+    part = NS(id=id * 10, file="/tv/Show/%s/%s" % (folder, name), size=size, exists=exists, audioStreams=lambda: [])
+    return NS(id=id, bitrate=bitrate, videoCodec=codec, videoResolution=str(height), height=height,
+              width=width, duration=duration, audioCodec="eac3", audioChannels=channels,
+              parts=[part], isOptimizedVersion=False)
+
+
+def episode(*copies, key="/library/metadata/1", number=1, title="Pilot"):
+    return NS(type="episode", title=title, index=number, parentIndex=1, grandparentTitle="Show",
+              grandparentRatingKey=50, key=key, media=list(copies), reload=lambda timeout: None,
+              locations=[c.parts[0].file for c in copies])
+
+
+def movie(*copies, key="/library/metadata/9", title="Film"):
+    return NS(type="movie", title=title, key=key, media=list(copies), guids=[NS(id="tmdb://77")])
+
+
+class Response:
+    def __init__(self, data, status=200):
+        self.data, self.status_code = data, status
+
+    def json(self):
+        return self.data
+
+
+class World:
+    def __init__(self, folder):
+        self.dir = folder
+        self.items, self.tracked, self.deleted, self.answers = [], None, [], []
+        self.fail = {}  # Sonarr/Radarr path -> HTTP status
+        self.plex_error = None
+
+    def track(self, copy):
+        """Make this the file Sonarr/Radarr knows."""
+        self.tracked = copy.parts[0]
+
+    def get(self, url, params=None, headers=None, timeout=None):
+        path = url.split("/api/v3/")[1]
+        if path in self.fail:
+            return Response(None, self.fail[path])
+        files = []
+        if self.tracked:
+            name = os.path.basename(self.tracked.file)
+            files = [{"id": 3, "relativePath": "Season 01/" + name}]
+        return Response({
+            "system/status": {},
+            "series": [{"id": 5, "tvdbId": 123}],
+            "movie": [{"id": 5, "tmdbId": 77, "hasFile": bool(files)}],
+            "episode": [{"seasonNumber": 1, "episodeNumber": n, "episodeFileId": 3} for n in (1, 2)],
+            "episodefile": files, "moviefile": files,
+        }[path])
+
+    def delete(self, url, headers=None, timeout=None):
+        self.deleted.append(int(url.rsplit("/", 1)[1]))
+        return Response(None)
+
+    def plex(self, *args, **kwargs):
+        if self.plex_error:
+            raise self.plex_error
+        kind = "show" if any(i.type == "episode" for i in self.items) else "movie"
+        section = NS(type=kind, search=lambda **_: list(self.items))
+        return NS(library=NS(section=lambda _: section), fetchItem=lambda _: NS(guids=[NS(id="tvdb://123")]))
+
+    def live(self, **kwargs):
+        """A real run. Returns the ids of the deleted copies."""
+        self.deleted = []
+        self.run(**kwargs)
+        return self.deleted
+
+    def run(self, *args, arr=True, runtime=None, **config):
+        cfg = json.loads((ROOT / "config_sample.json").read_text())
+        cfg["RUNTIME"].update({"AUTO_DELETE": True, "DRY_RUN": False}, **(runtime or {}))
+        cfg["PLEX"].update(LIBRARIES=["Lib"], SERVER_URL="http://plex", AUTH_TOKEN="SECRET")
+        for kind in ("SONARR", "RADARR"):
+            cfg["SCORING"][kind]["enabled"] = arr
+        cfg.update(config)
+        for name in ("plex_dupefinder.py", "config.py"):
+            shutil.copy(ROOT / name, self.dir)
+        (self.dir / "config.json").write_text(json.dumps(cfg))
+        for name in ("config", "plex_dupefinder"):
+            sys.modules.pop(name, None)
+        answers = iter(self.answers)
+
+        def answer(_):
+            try:
+                return next(answers)
+            except StopIteration:
+                raise EOFError
+
+        script = str(self.dir / "plex_dupefinder.py")
+        output = io.StringIO()
+        with mock.patch("plexapi.server.PlexServer", self.plex), \
+                mock.patch("requests.get", self.get), mock.patch("requests.delete", self.delete), \
+                mock.patch("builtins.input", answer), mock.patch("time.sleep"), \
+                mock.patch.object(sys, "argv", [script, *args]), \
+                contextlib.redirect_stdout(output), pytest.raises(SystemExit) as stop:
+            runpy.run_path(script, run_name="__main__")
+        self.code, self.output = stop.value.code, output.getvalue()
+
+
+@pytest.fixture
+def world(tmp_path):
+    return World(tmp_path)
+
+
+@pytest.fixture
+def pair(world):
+    """An episode with a good copy that Sonarr tracks (1) and a worse one (2)."""
+    good, plain = media(1, GOOD), media(2, PLAIN)
+    world.items = [episode(good, plain)]
+    world.track(good)
+    return world

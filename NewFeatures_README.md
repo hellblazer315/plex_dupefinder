@@ -62,4 +62,8 @@ Added support to use Radarr and/or Sonarr as the file selector. This is most use
 
 When the `RADARR` or `SONARR` setting has the **enabled** option set to `true`, Plex Dupefinder will use the configured **url** and **api_key** to query Radarr or Sonarr for which file it has imported for a given movie or episode.
 
-If `AUTO_DELETE` is enabled, the file Radarr/Sonarr has on record will be the default selection to keep. If the connection to Radarr/Sonarr fails or there is otherwise an issue it will fallback to the standard scoring method. If `AUTO_DELETE` is disabled, the file Radarr/Sonarr has on record will be marked with a ⭐ and using the "r" option will auto-select the Radarr/Sonarr determined file.
+If `AUTO_DELETE` is enabled, the file Radarr/Sonarr has on record is kept. If they have no file for a title, the standard scoring method is used.
+
+If Radarr/Sonarr returns an error, nothing is removed for that title. If it is enabled but does not answer at startup, the run stops, unless it only does cleanup (`SKIP_OTHER_DUPES`) or `FIND_DUPLICATE_FILEPATHS_ONLY`, which do not use it.
+
+If `AUTO_DELETE` is disabled, the file Radarr/Sonarr has on record is marked with a ⭐ and the "r" option selects it.

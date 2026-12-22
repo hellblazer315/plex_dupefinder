@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 
 # === Import Standard Libraries ===
-import collections
 import itertools
 import logging
 import os
@@ -15,6 +14,8 @@ from pytz import timezone
 
 # === Import Project Config ===
 from config import cfg
+from arr import ArrClient, ArrError
+from conflicts import decide_by_score, decide_with_arr, keep
 
 # === Ensure URL Compatibility ===
 try:
@@ -68,8 +69,8 @@ log = logging.getLogger("Plex_Dupefinder")
 try:
     plex = PlexServer(cfg['PLEX']['SERVER_URL'], cfg['PLEX']['AUTH_TOKEN'])
 except:
-    log.exception("Exception connecting to server %r with token %r", cfg['PLEX']['SERVER_URL'], cfg['PLEX']['AUTH_TOKEN'])
-    print(f"Exception connecting to {cfg['PLEX']['SERVER_URL']} with token: {cfg['PLEX']['AUTH_TOKEN']}")
+    log.exception("Exception connecting to server %r", cfg['PLEX']['SERVER_URL'], extra=log_tz)
+    print(f"Could not connect to {cfg['PLEX']['SERVER_URL']}. Check SERVER_URL and AUTH_TOKEN in config.json.")
     exit(1)
 
 ############################################################
@@ -208,8 +209,8 @@ def get_item_metadata(item, item_metadata=None):
     elif item.type == 'episode':
         series_key = item.grandparentRatingKey
         metadata['series_key'] = safe_getattr(item, 'grandparentRatingKey', default=0)
-        metadata['season_number'] = safe_getattr(item, 'parentIndex', default=0)
-        metadata['episode_number'] = safe_getattr(item, 'index', default=0)
+        metadata['season_number'] = safe_getattr(item, 'parentIndex', default=None)
+        metadata['episode_number'] = safe_getattr(item, 'index', default=None)
 
         if series_key in series_metadata:
             metadata['tvdb_id'] = series_metadata[series_key]['tvdb_id']
@@ -221,9 +222,7 @@ def get_item_metadata(item, item_metadata=None):
                         try:
                             tvdb_id = int(guid.id.replace("tvdb://", "").split("?")[0])
                             series_metadata[series_key] = {
-                                "tvdb_id": tvdb_id,
-                                "sonarr_series_id": None,
-                                "seasons": {}
+                                "tvdb_id": tvdb_id
                             }
                             metadata['tvdb_id'] = tvdb_id
                             break
@@ -281,8 +280,8 @@ def get_media_info(item, item_metadata):
         # Extract TV specific metadata
         info['tvdb_id'] = item_metadata.get('tvdb_id', 0) if item_metadata else 0
         info['series_key'] = item_metadata.get('series_key', 0) if item_metadata else 0
-        info['season_number'] = item_metadata.get('season_number', 0) if item_metadata else 0
-        info['episode_number'] = item_metadata.get('episode_number', 0) if item_metadata else 0
+        info['season_number'] = item_metadata.get('season_number') if item_metadata else None
+        info['episode_number'] = item_metadata.get('episode_number') if item_metadata else None
 
 
     # Get Audio Channels
@@ -323,11 +322,16 @@ def get_media_info(item, item_metadata):
     return info
 
 
-def delete_item(show_key, media_id, file_size, file_path):
+# Files already deleted (or simulated) in this run: {paths: status}
+handled_files = {}
+
+
+def delete_item(show_key, media_id, file_size, file_path, full_path):
     """
     Send a DELETE request to the Plex API to remove a media item by ID.
     Honors DRY_RUN config for previewing deletions.
     Updates global counters for reporting.
+    Returns 'would_delete', 'deleted' or 'delete_failed'.
     """
 
     # Use local helper to convert bytes into a human-readable string
@@ -347,20 +351,39 @@ def delete_item(show_key, media_id, file_size, file_path):
         global total_deleted_files, total_deleted_size
         total_deleted_files += 1
         total_deleted_size += file_size
-    
+
+    # A multi-episode file is listed under each of its episodes, but there is only one to delete
+    file_key = tuple(full_path)
+    if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
+        file_key += (show_key, media_id)  # here every entry shares one path
+    if file_key in handled_files:
+        print(f"\t\tAlready handled in this run: {file_path!r}")
+        return handled_files[file_key]
+
     if cfg['RUNTIME']['DRY_RUN']:
         # Simulate deletion without sending API request
         track_deletion(file_size)
         log_deletion_result("Would've deleted media item (DRY RUN):", "\t\tDRY RUN -- ✨")
+        status = 'would_delete'
     else:
         # Perform actual deletion
-        response = requests.delete(delete_url, headers={'X-Plex-Token': cfg['PLEX']['AUTH_TOKEN']})
-        if response.status_code == 200:
+        try:
+            response = requests.delete(delete_url, headers={'X-Plex-Token': cfg['PLEX']['AUTH_TOKEN']}, timeout=60)
+            deleted = response.status_code == 200
+        except requests.RequestException:
+            log.exception("DELETE request failed", extra=log_tz)
+            deleted = False
+        if deleted:
             track_deletion(file_size)
             log_deletion_result("Successfully deleted", "✨")
         else:
             log_deletion_result("Deletion failed", "⚠️")
-            
+        status = 'deleted' if deleted else 'delete_failed'
+        time.sleep(2)
+
+    handled_files[file_key] = status
+    return status
+
 
 ############################################################
 # MISC METHODS
@@ -386,7 +409,8 @@ def safe_getattr(obj, attr, default=None, label=None):
         The attribute value or the default
     """
     try:
-        return getattr(obj, attr)
+        value = getattr(obj, attr)
+        return default if value is None else value
     except AttributeError:
         if label:
             log.debug(label, extra=log_tz)
@@ -404,9 +428,9 @@ def write_decision(title=None, keeping=None, removed=None):
     if title:
         lines.append('\nTitle    : %s\n' % title)
     if keeping:
-        lines.append('\tKeeping (%d): %r\n' % (keeping['score'], keeping))
+        lines.append('\tKeeping (%d): %r\n' % (keeping.get('score', 0), keeping))
     if removed:
-        lines.append('\tRemoving (%d): %r\n' % (removed['score'], removed))
+        lines.append('\tRemoving (%d): %r\n' % (removed.get('score', 0), removed))
 
     with open(decision_filename, 'a') as fp:
         fp.writelines(lines)
@@ -447,7 +471,7 @@ def should_skip_deletion(media_id, part_info, context, check_file_size=True):
         return True
 
     # Check if file path is in skip list
-    if should_skip(part_info['file']):
+    if is_skip_list(part_info['file']):
         log.info(f"[{context}] Skipping removal per SKIP_LIST: %r - %r",
                  media_id, part_info['file_short'], extra=log_tz)
         print(f"\t[{context}] Skipping removal per SKIP_LIST: %r - %r" %
@@ -567,106 +591,63 @@ def build_tabulated(parts, items, arr_override_id=None):
 
     return headers, part_data
 
-def get_radarr_file(tmdb_id):
-    """Fetch the file name from Radarr using the TMDB ID."""
-    radarr_url = cfg['SCORING']['RADARR']['url']
-    api_key = cfg['SCORING']['RADARR']['api_key']
-    
-    headers = {"X-Api-Key": api_key}
-    params = {"tmdbId": tmdb_id}
-    
-    response = requests.get(f"{radarr_url}/api/v3/movie", headers=headers, params=params)
-    if response.status_code == 200:
-        movies = response.json()
-        if movies:
-            movie = movies[0]  # Assume the first match is correct
-            if "movieFile" in movie and "relativePath" in movie["movieFile"]:
-                return movie["movieFile"]["relativePath"]  # Extract just the filename
-    return None
+def build_arr_clients():
+    """Create a client per media type for each enabled Sonarr/Radarr, if this run needs them."""
+    clients = {}
+    if cfg['RUNTIME']['SKIP_OTHER_DUPES'] or cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
+        return clients
+    for media_type, kind in (('movie', 'radarr'), ('episode', 'sonarr')):
+        settings = cfg['SCORING'][kind.upper()]
+        if settings['enabled']:
+            clients[media_type] = ArrClient(kind, settings['url'], settings['api_key'])
+    return clients
 
-    
-def get_sonarr_file(part_info):
-    """Fetch the preferred file from Sonarr for a specific episode based on tvdbid, season, and episode number."""
-    sonarr_url = cfg['SCORING']['SONARR']['url']
-    api_key = cfg['SCORING']['SONARR']['api_key']
 
-    headers = {"X-Api-Key": api_key}
+def decide(parts, clients):
+    """Pick the copy to keep: {'keep': id or None, 'reason': str, 'recommended': id or None}."""
+    if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
+        return keep(min(parts), "lowest Plex ID for the same file path")
+    media_type = next(iter(parts.values()))['media_type']
+    if media_type in clients:
+        return decide_with_arr(parts, clients[media_type])
+    return decide_by_score(parts)
 
-    series_key = part_info['series_key']
-    tvdb_id = series_metadata[series_key]['tvdb_id']
-    season_number = part_info['season_number']
-    episode_number = part_info['episode_number']
 
-    # Ensure Sonarr series ID is set
-    if not series_metadata[series_key]['sonarr_series_id']:
-        response = requests.get(f"{sonarr_url}/api/v3/series", headers=headers, params={"tvdbId": tvdb_id})
-        if response.status_code == 200:
-            series_list = response.json()
-            if series_list:
-                sonarr_series_id = series_list[0]['id']
-                series_metadata[series_key]['sonarr_series_id'] = sonarr_series_id
-            else:
-                log.warning(f"No Sonarr series found for TVDB ID: {tvdb_id}", extra=log_tz)
-                return None
-        else:
-            log.warning(f"Sonarr series lookup failed (TVDB ID: {tvdb_id})", extra=log_tz)
-            return None
+def remove_part(media_id, part_info):
+    """Delete (or simulate deleting) one copy and log the decision."""
+    action = delete_item(part_info['show_key'], media_id, part_info['file_size'],
+                         part_info['file_short'], part_info['file'])
+    if action != 'delete_failed':
+        write_decision(removed=part_info)
 
-    # Ensure episode data for this season is cached
-    if season_number not in series_metadata[series_key]['seasons']:
-        series_id = series_metadata[series_key]['sonarr_series_id']
-        params = {
-            "seriesId": series_id,
-            "seasonNumber": season_number,
-            "includeEpisodeFile": "true"
-        }
-        response = requests.get(f"{sonarr_url}/api/v3/episode", headers=headers, params=params)
-        if response.status_code == 200:
-            episodes = response.json()
-            series_metadata[series_key]['seasons'][season_number] = {
-                ep['episodeNumber']: ep for ep in episodes if 'episodeFile' in ep and ep['episodeFile']
-            }
-        else:
-            log.warning(f"Failed to fetch episodes from Sonarr for series ID {series_id}", extra=log_tz)
-            return None
 
-    # Look for specific episode
-    episode_data = series_metadata[series_key]['seasons'][season_number].get(episode_number)
-    if episode_data:
-        return episode_data['episodeFile']['relativePath']
-    
-    return None
+def choose_copy(title, parts, clients):
+    """Ask which copy to keep. Returns its media id, or None to keep them all."""
+    print("\nWhich media item do you wish to keep for %r ?\n" % title)
+    by_path = cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']
+    ranked = sorted(parts, key=(lambda i: i) if by_path else (lambda i: -parts[i]['score']))
+    decision = decide(parts, clients)
+    arr_ids = [i for i in ranked if parts[i].get('arr_tracked')]
+    arr_id = arr_ids[0] if len(arr_ids) == 1 else None
 
-def get_arr_override_id(parts):
-    """
-    Return the media_id of the part matching a *arr (Radarr/Sonarr) preferred file.
-    Only used if *arr integration is enabled in config.
-    """
-    for media_id, part_info in parts.items():
-        if part_info['media_type'] == 'movie' and cfg['SCORING']['RADARR']['enabled']:
-            # Movie/Radarr Logic
-            tmdb_id = part_info['tmdb_id']
-            if tmdb_id:
-                radarr_file = get_radarr_file(tmdb_id)
-                actual_file = os.path.basename(part_info['file'][0])
-                expected_file = os.path.basename(radarr_file)
-                if radarr_file and actual_file == expected_file:
-                    log.info(f"Radarr override matched file: {radarr_file}", extra=log_tz)
-                    return media_id
-        elif part_info['media_type'] == 'episode' and cfg['SCORING']['SONARR']['enabled']:
-            # TV/Sonarr Logic
-            tvdb_id = part_info['tvdb_id']
-            series_key = part_info['series_key']
-            season_number = part_info['season_number']
-            episode_number = part_info['episode_number']
-            if tvdb_id and series_key and season_number and episode_number:
-                sonarr_file = get_sonarr_file(part_info)
-                actual_file = os.path.basename(part_info['file'][0])
-                expected_file = os.path.basename(sonarr_file)
-                if sonarr_file and actual_file == expected_file:
-                    log.info(f"Sonarr override matched file: {sonarr_file}", extra=log_tz)
-                    return media_id
+    choices = dict(enumerate(ranked, start=1))
+    headers, data = build_tabulated(parts, choices, arr_id)
+    print(tabulate(data, headers=headers))
+    print("\n%s: %s" % ("Suggestion" if decision['keep'] else "Needs review", decision['reason']))
 
+    prompt_msg = "\nChoose item to keep (0 or s = skip | 1 or b = best"
+    if arr_id:
+        prompt_msg += " | r = *arr preferred"
+    answer = input(prompt_msg + "): ").lower().strip()
+    if answer in ('0', 's'):
+        return None
+    if answer == 'b':
+        return ranked[0]
+    if answer == 'r' and arr_id:
+        return arr_id
+    if answer.isdecimal() and int(answer) in choices:
+        return choices[int(answer)]
+    print("Unexpected response, nothing will be removed")
     return None
 
 
@@ -714,7 +695,18 @@ if __name__ == "__main__":
     if args.skip_other_dupes:
         cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
 
-    process_later = {} # Queue of media items to decide on after scanning
+    print("DRY RUN: nothing will be deleted" if cfg['RUNTIME']['DRY_RUN'] else "LIVE RUN: files will be deleted")
+
+    # Stop before doing anything if Sonarr/Radarr is enabled but not answering
+    arr_clients = build_arr_clients()
+    try:
+        for client in arr_clients.values():
+            client.check()
+    except ArrError as e:
+        print("Stopping: %s. Check its url and api_key in config.json." % e)
+        sys.exit(2)
+
+    process_later = {} # Queue of media items to decide on after scanning, by Plex key
 
     # Process Sections/Libraries
     print("Finding dupes...")
@@ -787,7 +779,7 @@ if __name__ == "__main__":
 
             # If more than one file remains, add it to the queue for later processing
             if len(parts) > 1:
-                process_later[title] = parts
+                process_later[item.key] = (title, parts)
             else:
                 # If only one file remains, skip it
                 log.info("No duplicates after ignoring optimized versions for : %r", item.title, extra=log_tz)
@@ -806,197 +798,87 @@ if __name__ == "__main__":
     # - Offer interactive or automatic deletion
     ############################################################
 
+    completed = False
+    needs_review = 0
     try:
-        for item, parts in process_later.items():
+        for item, parts in process_later.values():
+            # Copies removed by the two cleanup steps must not be considered again below
+            removed = set()
+
             # Remove all unavailable media that are not in SKIP_LIST
             if cfg['RUNTIME']['FIND_UNAVAILABLE']:
-                title_decided = False
                 for media_id, part_info in parts.items():
-                    if not part_info['file_exists']:
-                        if not title_decided:
-                            title_decided = True
-                            write_decision(title=item)
+                    if part_info['file_exists'] or should_skip_deletion(media_id, part_info, context="UNAVAILABLE"):
+                        continue
+                    if not removed:
+                        write_decision(title=item)
+                    print("Removing unavailable media : %r - %r" % (media_id, part_info['file_short']))
+                    removed.add(media_id)
+                    remove_part(media_id, part_info)
 
-                        if should_skip_deletion(media_id, part_info, context="UNAVAILABLE"):
-                            continue
-                        
-                        # Delete the media part
-                        log.info("Removing unavailable media : %r - %r (size: %r)",
-                                media_id, part_info['file_short'], part_info['file_size'], extra=log_tz)
-                        print("Removing unavailable media : %r - %r (size: %r)" %
-                            (media_id, part_info['file_short'], part_info['file_size']))
-                        delete_item(part_info['show_key'], media_id, part_info['file_size'], part_info['file_short'])
-                        write_decision(removed=part_info)
-                        time.sleep(2)
-
-            # Additional cleanup logic for .ts files (if configured)
+            # Remove .ts files, but only if a copy of another type remains
             if cfg['RUNTIME']['FIND_EXTRA_TS']:
-                title_decided = False
-                file_exts = {}
-                for media_id, part_info in parts.items():
-                    for k,v in part_info['file_exts'].items():
-                        file_exts[k] = file_exts.get(k, 0) + v
+                left = {i: p for i, p in parts.items() if i not in removed}
+                extra_ts = {i: p for i, p in left.items() if set(p['file_exts']) == {'.ts'}}
+                if any(p['file_exists'] and '.ts' not in p['file_exts'] for p in left.values()):
+                    for media_id, part_info in extra_ts.items():
+                        if should_skip_deletion(media_id, part_info, context="EXTRA_TS", check_file_size=False):
+                            continue
+                        if not removed:
+                            write_decision(title=item)
+                        print("Removing extra TS media : %r - %r" % (media_id, part_info['file_short']))
+                        removed.add(media_id)
+                        remove_part(media_id, part_info)
 
-                # Only remove .ts files if there's at least one other type present
-                if len(file_exts) > 1 and ".ts" in file_exts:
-                    for media_id, part_info in parts.items():
-                        if ".ts" in part_info['file_exts']:
-                            if not title_decided:
-                                title_decided = True
-                                write_decision(title=item)
-                            
-                            # Skip if part contains multiple types
-                            if len(part_info['file_exts']) != 1:
-                                print("\tSkipping removal of %r as there is more than one file type that make up %r for %s."
-                                    % (part_info['file_short'], media_id, item))
-                                continue
+            if removed:
+                parts = {i: p for i, p in parts.items() if i not in removed}
 
-                            if should_skip_deletion(media_id, part_info, context="EXTRA_TS", check_file_size=False):
-                                continue
+            if cfg['RUNTIME']['SKIP_OTHER_DUPES'] or len(parts) < 2:
+                continue
 
-                            # Delete the TS files
-                            log.info("Removing extra TS media : %r - %r", media_id, part_info['file_short'], extra=log_tz)
-                            print("Removing extra TS media : %r - %r" % (media_id, part_info['file_short']))
-                            delete_item(part_info['show_key'], media_id, part_info['file_size'], part_info['file_short'])
-                            write_decision(removed=part_info)
-                            time.sleep(2)
+            ############################################################
+            # DUPLICATE RESOLUTION
+            # Decide which duplicate to keep and remove others
+            # Based on config: interactive prompt or auto-delete
+            ############################################################
 
-            if not cfg['RUNTIME']['SKIP_OTHER_DUPES']:
+            if cfg['RUNTIME']['AUTO_DELETE']:
+                print("\nDetermining best media item to keep for %r ..." % item)
+                decision = decide(parts, arr_clients)
+                if not decision['keep']:
+                    print("🔎 Needs review, nothing removed: %s" % decision['reason'])
+                    log.info("Needs review: %r - %s", item, decision['reason'], extra=log_tz)
+                    needs_review += 1
+                    continue
+            else:
+                chosen = choose_copy(item, parts, arr_clients)
+                if not chosen:
+                    print("Skipping deletion(s) for %r" % item)
+                    continue
+                decision = keep(chosen, "chosen by user")
 
-                ############################################################
-                # DUPLICATE RESOLUTION
-                # Decide which duplicate to keep and remove others
-                # Based on config: interactive prompt or auto-delete
-                ############################################################
-
-                if not cfg['RUNTIME']['AUTO_DELETE']:
-                    # Interactive/Manual Mode
-                    partz = {}
-                    print("\nWhich media item do you wish to keep for %r ?\n" % item)
-
-                    if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
-                        sort_key = "id"
-                        sort_order_reverse = False
-                    else:
-                        sort_key = "score"
-                        sort_order_reverse = True
-
-                    # Sort parts by score (or ID) and build choice map
-                    media_items = {}
-                    best_item = None
-                    for pos, (media_id, part_info) in enumerate(collections.OrderedDict(
-                            sorted(parts.items(), key=lambda x: x[1][sort_key], reverse=sort_order_reverse)).items(), start=1):
-
-                        if pos == 1:
-                            best_item = part_info  # Presume best item by score
-                        media_items[pos] = media_id
-                        partz[media_id] = part_info
-
-                    arr_override_id = get_arr_override_id(parts)
-                    first_part = next(iter(parts.values()))
-                    headers, data = build_tabulated(partz, media_items, arr_override_id)
-                    print(tabulate(data, headers=headers))
-
-                    # Prompt user for selection
-                    prompt_msg = "\nChoose item to keep (0 or s = skip | 1 or b = best"
-                    if arr_override_id:
-                        if (first_part['media_type'] == 'movie' and cfg['SCORING']['RADARR']['enabled']) or \
-                        (first_part['media_type'] == 'episode' and cfg['SCORING']['SONARR']['enabled']):
-                            prompt_msg += " | r = *arr preferred"
-                    prompt_msg += "): "
-
-                    keep_item = input(prompt_msg).lower().strip()   
-                    if (keep_item != 's') and (keep_item == 'b' or keep_item == 'r' or 0 < int(keep_item) <= len(media_items)):
-                        # Process if either "r", "b" or a valid 'id' input
-                        write_decision(title=item)
-                        for media_id, part_info in parts.items():
-                            if keep_item == 'r' and arr_override_id and media_id == arr_override_id:
-                                # Use *arr preferred if "r" input and a *arr override exists
-                                print("\tKeeping (%d - *arr preferred): %r" % (part_info['score'], media_id))
-                                write_decision(keeping=part_info)
-                            elif keep_item == 'b' and best_item == part_info:
-                                # Keep best item if "b" input
-                                print("\tKeeping (%d - best score): %r" % (part_info['score'], media_id))
-                                write_decision(keeping=part_info)
-                            elif keep_item not in ['b', 'r'] and media_id == media_items[int(keep_item)]:
-                                # Keep user specified 'id'
-                                print("\tKeeping (%d - manual): %r" % (part_info['score'], media_id))
-                                write_decision(keeping=part_info)
-                            else:
-                                # Remove any other part
-                                print("\tRemoving (%d): %r" % (part_info['score'], media_id))
-                                delete_item(part_info['show_key'], media_id, part_info['file_size'], part_info['file_short'])
-                                write_decision(removed=part_info)
-                                time.sleep(2)
-                    elif keep_item == 's' or int(keep_item) == 0:
-                        # Skip item if "s" input
-                        print("Skipping deletion(s) for %r" % item)
-                    else:
-                        print("Unexpected response, skipping deletion(s) for %r" % item)
-                else:
-                    # Auto-Delete Mode
-                    print("\nDetermining best media item to keep for %r ..." % item)
-                    keep_score = 0
-                    keep_id = None
-
-                    # Determine best item
-                    if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
-                        # Decide best item by lowest ID (file path match)
-                        for media_id, part_info in parts.items():
-                            if keep_score == 0 or int(part_info['id']) < keep_score:
-                                keep_score = int(part_info['id'])
-                                keep_id = media_id
-                    else:
-                        if cfg['SCORING']['RADARR']['enabled'] or cfg['SCORING']['SONARR']['enabled']:
-                            # Decide best item by Radarr/Sonarr
-                            arr_override_id = get_arr_override_id(parts)
-                            if arr_override_id:
-                                keep_id = arr_override_id
-                                media_type = parts[keep_id]['media_type']
-                                if media_type == 'movie':
-                                    arr="Radarr"
-                                elif media_type == 'episode':
-                                    arr="Sonarr"
-                                log.info("Auto-deleting using *arr override (%s): %s", arr, parts[keep_id]['file_short'], extra=log_tz)
-                                print(f"🛑 Auto-selected using {arr} override: {parts[keep_id]['file_short']}")
-                            else:
-                                log.info("No *arr override found, using score-based selection", extra=log_tz)
-                        else:
-                            log.info("*arr override disabled; using score-based selection", extra=log_tz)
-
-                        # Decide best item by score if *arr not used or found
-                        if not keep_id:
-                            for media_id, part_info in parts.items():
-                                if int(part_info['score']) > keep_score:
-                                    keep_score = part_info['score']
-                                    keep_id = media_id
-
-                    if keep_id:
-                        # Delete other items
-                        write_decision(title=item)
-                        for media_id, part_info in parts.items():
-                            formatted_score = '{:,}'.format(part_info['score'])
-                            if media_id == keep_id:
-                                print("✅%s🔺 %s 🆔%d" % (formatted_score, part_info['file_short'], media_id))
-                                write_decision(keeping=part_info)
-                            else:
-                                print("\tRemoving : %r - %r" % (media_id, part_info['file']))
-                                if is_skip_list(part_info['file']):
-                                    print("☑️%s🔺 %s 🆔%d" % (formatted_score, part_info['file_short'], media_id))
-                                else:
-                                    print("❌%s🔺 %s 🆔%d" % (formatted_score, part_info['file_short'], media_id))
-                                    delete_item(part_info['show_key'], media_id, part_info['file_size'], part_info['file_short'])
-                                    write_decision(removed=part_info)
-                                    time.sleep(2)
-                    else:
-                        print("Unable to determine best media item to keep for %r", item)
+            keep_id = decision['keep']
+            print("✅ Keeping %s 🆔%d (%s)" % (parts[keep_id]['file_short'], keep_id, decision['reason']))
+            write_decision(title=item, keeping=parts[keep_id])
+            for media_id, part_info in parts.items():
+                if media_id == keep_id:
+                    continue
+                if cfg['RUNTIME']['AUTO_DELETE'] and is_skip_list(part_info['file']):
+                    print("☑️ Not removing, in SKIP_LIST: %s 🆔%d" % (part_info['file_short'], media_id))
+                    continue
+                print("❌ Removing %s 🆔%d" % (part_info['file_short'], media_id))
+                remove_part(media_id, part_info)
+        completed = True
     except KeyboardInterrupt:
         print("\n⛔️ Process interrupted by user.")
+    except EOFError:
+        print("\n⛔️ No input available. Set AUTO_DELETE to run without prompts.")
     finally:
         # Print/log final stats
-        total_deleted_size_gb = total_deleted_size / (1024 * 1024 * 1024)
-        print("Total Deleted Files:", total_deleted_files)
-        log.info("Total Deleted Files: %r", total_deleted_files, extra=log_tz)
-        print("Total Deleted Size (GB): {:.2f}".format(total_deleted_size_gb))
-        log.info("Total Deleted Size (GB): {:.2f}".format(total_deleted_size_gb), extra=log_tz)
-
+        would = "Would delete" if cfg['RUNTIME']['DRY_RUN'] else "Deleted"
+        summary = "%s: %d files, %.2f GB. Needs review: %d titles." % (
+            would, total_deleted_files, total_deleted_size / (1024 ** 3),
+            needs_review)
+        print("\n" + summary)
+        log.info(summary, extra=log_tz)
+    sys.exit(0 if completed else 1)

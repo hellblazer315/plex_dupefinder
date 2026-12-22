@@ -31,7 +31,7 @@
       "api_key": "abc123"
     },
     "SONARR": {
-      "enabled": true,
+      "enabled": false,
       "url": "http://localhost:8989",
       "api_key": "abc123"
     }
