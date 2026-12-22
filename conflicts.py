@@ -9,6 +9,9 @@ from arr import ArrError
 
 CODECS = {"x264": "h264", "avc": "h264", "x265": "hevc", "h265": "hevc"}
 EPISODES = re.compile(r"s(\d{1,3})((?:[ ._-]*e\d{1,4})+(?:-\d{1,4}(?!\d|p))?)", re.I)
+TITLE_ID = re.compile(r"[\[{(](tmdb|tvdb|imdb)(?:id)?[-=](tt\d+|\d+)[\]})]", re.I)
+YEAR = re.compile(r"[(\[]((?:19|20)\d\d)[)\]]")
+SEASON_FOLDER = re.compile(r"(season|series|specials|s\d)", re.I)
 
 
 def review(reason, recommended=None):
@@ -41,6 +44,34 @@ def episode_span(path):
     return int(match[1]), min(numbers), max(numbers)
 
 
+def title_labels(path):
+    """
+    IDs and year in the folder names, e.g. {"tmdb": "3597", "year": "1997"}.
+    The folder closest to the file wins; the file name only fills in what no folder has.
+    """
+    *folders, name = re.split(r"[\\/]", path)
+    labels = {}
+    for text in [f for f in reversed(folders) if not SEASON_FOLDER.match(f)] + [name]:
+        for kind, value in TITLE_ID.findall(text):
+            labels.setdefault(kind.lower(), value.lower())
+        year = YEAR.search(text)
+        if year:
+            labels.setdefault("year", year[1])
+    return labels
+
+
+def different_titles(infos):
+    """How the folder names contradict each other, which suggests a wrong match in Plex, or None."""
+    labels = [title_labels(i["file"][0]) for i in infos]
+    same_id = False
+    for kind in ("tmdb", "tvdb", "imdb", "year"):
+        values = {found[kind] for found in labels if kind in found}
+        if len(values) > 1 and not (kind == "year" and same_id):
+            return "folder names point to different titles (%s %s)" % (kind, " vs ".join(sorted(values)))
+        same_id = same_id or all(kind in found for found in labels)
+    return None
+
+
 def safety_issue(parts, rules):
     """Reasons the copies may not be interchangeable, whatever their scores."""
     infos = list(parts.values())
@@ -51,6 +82,9 @@ def safety_issue(parts, rules):
             if identity in seen:
                 return "same name and size: may be one file reached by two paths"
             seen.add(identity)
+    mismatch = different_titles(infos)
+    if mismatch:
+        return mismatch
     if infos[0]["media_type"] == "episode":
         if len({episode_span(i["file"][0]) for i in infos}) > 1:
             return "files cover different episodes"

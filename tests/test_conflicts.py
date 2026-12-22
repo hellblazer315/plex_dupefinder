@@ -7,7 +7,7 @@ import pytest
 from conftest import GOOD, PLAIN, episode, media
 
 from arr import recover_group
-from conflicts import episode_span, resolution_tier
+from conflicts import different_titles, episode_span, resolution_tier
 
 REVIEW = {1: "review", 2: "review"}
 RESOLVED = {1: "keep", 2: "would_delete"}
@@ -54,11 +54,35 @@ def test_known_bad_group_stays_bad(world):
     ({"duration": None}, "runtime unknown"),
     ({"name": "Show S01E01-E02 [WEBDL-1080p]-EDITH.mkv"}, "different episodes"),
     ({"name": GOOD, "folder": "Alias"}, "same name and size"),
+    ({"folder": "Other (1997) {tvdb-9}"}, "folder names point to different titles (tvdb 8 vs 9)"),
 ])
 @pytest.mark.parametrize("arr", [True, False])
 def test_unsafe_pairs_go_to_review(world, change, reason, arr):
-    tracked_and(world, {"name": PLAIN, **change}, name=GOOD)
+    tracked_and(world, {"name": PLAIN, **change}, name=GOOD, folder="Show (2014) {tvdb-8}")
     assert world.live(arr=arr) == [] and reason in world.output
+    if "folder" in change:  # still a review when the tracked file is always kept
+        assert world.live(arr=arr, rules={"ALWAYS_KEEP_TRACKED": True}) == []
+
+
+@pytest.mark.parametrize("a, b, label", [
+    ("/m/I Am Soldier (2014) {tmdb-259453}/a.mkv", "/m/I Know (1997) {tmdb-3597}/b.mkv", "tmdb"),
+    ("/m/Film (2014) [tmdbid-1]/a.mkv", "/m/Film (2014) {tmdb-2}/b.mkv", "tmdb"),
+    ("/m/Film [imdbid=tt1]/a.mkv", "/m/Film [imdb-tt2]/b.mkv", "imdb"),
+    ("/m/Film (2014)/a.mkv", "/m/Film (1997) {tmdb-2}/b.mkv", "year"),
+    ("/m/Film (2014).mkv", "/m/Film (1997).mkv", "year"),
+    (r"D:\m\Film (2014)\a.mkv", r"D:\m\Film (1997)\b.mkv", "year"),
+    # the same title, or nothing to go by
+    ("/m/Film (2014) {tmdb-1}/a.mkv", "/m/stage/Film (2014) {tmdb-1}/b.mkv", None),
+    ("/m/Film (2014) {tmdb-1}/a.mkv", "/4k/Film (2015) {tmdb-1}/b.mkv", None),
+    ("/m/Film (2014) {tmdb-1}/a.mkv", "/m/Film (2014) {imdb-tt1}/b.mkv", None),
+    ("/m/Film/a.mkv", "/m/Film (2014) {tmdb-1}/b.mkv", None),
+    ("/tv/Show (2010) {tvdb-1}/Season 01/a.mkv", "/tv/Show (2010) {tvdb-1}/Show/Season 01/b.mkv", None),
+    ("/tv/Show (2010)/Season 01 (2010)/a.mkv", "/tv/Show (2010)/Season 01 (2011)/b.mkv", None),
+    ("/tv/Show (2010)/S01E01 (1985).mkv", "/tv/Show (2010)/Show (2010) S01E01.mkv", None),
+])
+def test_folder_names(a, b, label):
+    found = different_titles([{"file": [a]}, {"file": [b]}])
+    assert found is None if label is None else "(%s " % label in found
 
 
 @pytest.mark.parametrize("better, rule, reason", [

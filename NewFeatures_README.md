@@ -94,10 +94,11 @@ Nothing is removed, and the title is marked for review, when:
 - Radarr/Sonarr returns an error, does not know the title, or tracks a file that is not among the copies
 - the untracked copy looks better (import it into Radarr/Sonarr first, or it may download the title again)
 - the evidence is mixed
+- the folder names carry different IDs or years, such as `{tmdb-259453}` and `{tmdb-3597}`. Plex has probably matched one of them to the wrong title; use Split Apart, then Fix Match
 - runtimes differ, the files cover different episodes, or they may be one file reached by two paths
 - a removed copy has more than twice the bitrate of the kept one, or has surround sound while the kept one is stereo
 
-Without Radarr/Sonarr, the highest dupefinder score is kept. The last two checks still apply, and tied scores go to review. Radarr and Sonarr are optional, and off by default.
+Without Radarr/Sonarr, the highest dupefinder score is kept. The last three checks still apply, and tied scores go to review. Radarr and Sonarr are optional, and off by default.
 
 If either is enabled but does not answer at startup, the run stops, unless it only does cleanup (`SKIP_OTHER_DUPES`) or `FIND_DUPLICATE_FILEPATHS_ONLY`, which do not use it.
 
@@ -107,7 +108,7 @@ These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.j
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `ALWAYS_KEEP_TRACKED` | `false` | Always keep the file Radarr/Sonarr tracks, even if another copy looks better. Copies that may not be interchangeable (different runtimes or episodes, or possibly the same file) still go to review |
+| `ALWAYS_KEEP_TRACKED` | `false` | Always keep the file Radarr/Sonarr tracks, even if another copy looks better. Copies that may not be interchangeable (different runtimes, episodes or folder IDs, or possibly the same file) still go to review |
 | `UNTRACKED_USES_SCORE` | `false` | For titles Radarr/Sonarr has no file for, use the dupefinder score instead of review |
 | `REVIEW_BITRATE_RATIO` | `2` | Review if a removed copy has more than this many times the kept bitrate. `0` turns it off |
 | `REVIEW_SURROUND_LOSS` | `true` | Review if surround sound would be removed and stereo kept |
@@ -122,6 +123,6 @@ These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.j
 
 - **Automatic setups stop deleting until you add `--delete`.** Before, `AUTO_DELETE` with `DRY_RUN` off was enough.
 - The first run adds the new settings to `config.json` and stops, so you can check them. Run it again to continue.
-- More titles go to review instead of being decided automatically, with or without Radarr/Sonarr. Among them are tied scores, copies with the same name and size, and copies with different runtimes.
+- More titles go to review instead of being decided automatically, with or without Radarr/Sonarr. Among them are tied scores, copies with the same name and size, copies whose folder names carry different IDs or years, and copies with different runtimes.
 - If the file Radarr/Sonarr tracks is not the better copy, the title goes to review. Set `ALWAYS_KEEP_TRACKED` to `true` to keep the tracked file as before.
 - Titles Radarr/Sonarr has no file for now go to review. Set `UNTRACKED_USES_SCORE` to `true` to score them as before.
