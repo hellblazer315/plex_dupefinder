@@ -4,6 +4,7 @@ This document outlines the additional features added to the Plex Dupefinder Pyth
 
 - [Dry Run Option](#dry-run-option)
 - [CSV and JSON Reports](#csv-and-json-reports)
+- [Several Plex Servers](#several-plex-servers)
 - [Prevent Plex Optimized Versions](#preventing-plex-optimized-versions)
 - [Handle Unavailable Files](#handling-unavailable-media-files)
 - [Delete .TS Files](#deleting-extra-ts-files)
@@ -36,6 +37,32 @@ There is one CSV row per file. The `action` column is one of:
 | `deleted` / `delete_failed` | Real run: the result |
 | `review` | Not clear-cut, nothing removed. See `reason` |
 | `skipped` | Left alone: your choice, `SKIP_LIST`, or an interrupted run |
+
+## Several Plex Servers
+
+To clean up more than one server with one command, list them under `PLEX` > `SERVERS` in `config.json`. Leave the list empty for a single server.
+
+```json
+"PLEX": {
+  "LIBRARIES": ["Movies", "TV"],
+  "SERVER_URL": "",
+  "AUTH_TOKEN": "your-token",
+  "SERVERS": [
+    {"NAME": "one", "SERVER_URL": "http://one:32400"},
+    {"NAME": "two", "SERVER_URL": "http://two:32400", "AUTH_TOKEN": "other-token", "LIBRARIES": ["Films"]}
+  ]
+}
+```
+
+`AUTH_TOKEN` and `LIBRARIES` can be left out of a server to use the ones above the list. Once the list has servers, only those are used.
+
+- Each server is handled on its own, with its own reports, `activity-<name>.log` and `decisions-<name>.log`.
+- Automatic dry runs go side by side. Prompts and real deletions go one server at a time.
+- If one server fails, the others still run, and the exit code is not 0.
+- `--server one` runs only that server. Repeat it for more.
+- All servers use the same Radarr/Sonarr settings.
+
+Servers that mirror each other are not matched up: each one makes its own decisions.
 
 ## Preventing Plex Optimized Versions
 

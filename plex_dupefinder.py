@@ -22,6 +22,7 @@ from config import cfg
 from arr import ArrClient, ArrError
 from conflicts import decide_by_score, decide_with_arr, keep
 from report import Report
+from servers import run_servers, select_server, server_names
 
 # === Ensure URL Compatibility ===
 try:
@@ -32,6 +33,87 @@ except ImportError:
 # === Import External Libraries ===
 from plexapi.server import PlexServer
 import requests
+
+############################################################
+# START
+# Command-line arguments, the run lock and the choice of server
+############################################################
+
+BANNER = r"""
+       _                 _                   __ _           _
+ _ __ | | _____  __   __| |_   _ _ __   ___ / _(_)_ __   __| | ___ _ __
+| '_ \| |/ _ \ \/ /  / _` | | | | '_ \ / _ \ |_| | '_ \ / _` |/ _ \ '__|
+| |_) | |  __/>  <  | (_| | |_| | |_) |  __/  _| | | | | (_| |  __/ |
+| .__/|_|\___/_/\_\  \__,_|\__,_| .__/ \___|_| |_|_| |_|\__,_|\___|_|
+|_|                             |_|
+
+#########################################################################
+# Maintainer:    hellblazer315                                          #
+# Current URL:    https://github.com/hellblazer315/plex_dupefinder      #
+# Original Author:   l3uddz                                             #
+# Source URL:      https://github.com/l3uddz/plex_dupefinder            #
+# --                                                                    #
+#         Part of the Cloudbox project: https://cloudbox.works          #
+#########################################################################
+#                   GNU General Public License v3.0                     #
+#########################################################################
+"""
+
+# Process command-line arguments
+# Create argument parser
+parser = argparse.ArgumentParser(
+    description='Find duplicate media in your Plex Library and remove lowest-rated (based on user-specified scoring) versions.')
+# Add arguments
+parser.add_argument('--dry-run', action='store_true', help='Simulate deletions without making actual changes. Temporarily sets DRY_RUN.')
+parser.add_argument('--skip-other-dupes', action='store_true', help='Skip interactive or automatic deletion logic for other dupes. Temporarily sets SKIP_OTHER_DUPES')
+parser.add_argument('--delete', action='store_true', help='Really delete files. Also needs DRY_RUN set to false in config.json. Without this option every run is a dry run.')
+parser.add_argument('--auto', action='store_true', help='Decide without prompting. Temporarily sets AUTO_DELETE; does not allow deletions by itself.')
+parser.add_argument('--csv', nargs='?', const='', metavar='PATH', help='Write a CSV report, by default to reports/<time>.csv.')
+parser.add_argument('--json', nargs='?', const='', metavar='PATH', help='Write a JSON report, by default to reports/<time>.json.')
+parser.add_argument('--server', action='append', metavar='NAME', help='Only use this server from PLEX > SERVERS. Can be repeated. Default: all of them.')
+parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)  # started by run_servers, which holds the lock
+# Parse the arguments
+args = parser.parse_args()
+if not args.child:
+    print(BANNER)
+    print("Initialized")
+# Override config values if arguments passed
+if args.delete and not args.dry_run and cfg['RUNTIME']['DRY_RUN']:
+    print("--delete ignored: DRY_RUN is true in config.json")
+if args.dry_run or not args.delete:
+    cfg['RUNTIME']['DRY_RUN'] = True
+if args.auto:
+    cfg['RUNTIME']['AUTO_DELETE'] = True
+if args.skip_other_dupes:
+    cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
+
+# Runs must not overlap. The lock is next to the script, so containers sharing the folder
+# see it too. It is released when the script exits.
+# Windows has no fcntl, so runs are not guarded there.
+run_lock = None if args.child else open(os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'plex_dupefinder.lock'), 'w')
+try:
+    if fcntl and run_lock:
+        fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("Stopping: another run is still active.")
+    sys.exit(3)
+
+# Several servers: one run each. Dry runs without prompts go side by side, the rest one at a time.
+try:
+    all_servers = server_names(cfg['PLEX'])
+except ValueError as e:
+    sys.exit("Check PLEX > SERVERS in config.json: %s" % e)
+unknown = [name for name in args.server or [] if name not in all_servers]
+if unknown:
+    sys.exit("Unknown server: %s. In config.json: %s" % (", ".join(unknown), ", ".join(all_servers) or "no SERVERS"))
+servers = [args.server[-1]] if args.child else [n for n in all_servers if not args.server or n in args.server]
+if len(servers) > 1:
+    unattended = cfg['RUNTIME']['AUTO_DELETE'] or cfg['RUNTIME']['SKIP_OTHER_DUPES']
+    sys.exit(run_servers(servers, cfg['RUNTIME']['DRY_RUN'] and unattended, run_lock if fcntl else None))
+server_name = servers[0] if servers else None
+server_suffix = '-' + server_name if server_name else ''
+if server_name:
+    select_server(cfg['PLEX'], server_name)
 
 ############################################################
 # INIT (LOGGER & PLEX SERVER SETUP)
@@ -55,7 +137,7 @@ series_metadata = {}
 logging.Formatter.converter = lambda *args: datetime.now(tz=tz).timetuple()
 
 # Define location for activity logs (next to the script)
-log_filename = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'activity.log')
+log_filename = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'activity%s.log' % server_suffix)
 
 # Configure logger
 logging.basicConfig(
@@ -401,7 +483,7 @@ def delete_item(show_key, media_id, file_size, file_path, full_path):
 # into human-readable formats.
 ############################################################
 
-decision_filename = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'decisions.log')
+decision_filename = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'decisions%s.log' % server_suffix)
 
 def safe_getattr(obj, attr, default=None, label=None):
     """
@@ -633,11 +715,17 @@ def remove_part(media_id, part_info):
 
 
 def report_path(value, extension):
-    """Turn a --csv/--json value into a path. The bare option uses reports/<time>.<extension>."""
-    if value is None or value:
-        return value
+    """
+    Turn a --csv/--json value into a path. The bare option uses reports/<time>.<extension>.
+    The server name is added when there are several, so they do not overwrite each other.
+    """
+    if value:
+        base, ext = os.path.splitext(value)
+        return base + server_suffix + ext if args.child else value
+    if value is None:
+        return None
     folder = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'reports')
-    return os.path.join(folder, datetime.now(tz).strftime('%Y%m%d-%H%M%S') + '.' + extension)
+    return os.path.join(folder, datetime.now(tz).strftime('%Y%m%d-%H%M%S') + server_suffix + '.' + extension)
 
 
 def choose_copy(title, parts, clients):
@@ -672,67 +760,12 @@ def choose_copy(title, parts, clients):
 
 ############################################################
 # MAIN
-# Entry point for the script. Handles argument parsing,
-# library section iteration, scoring, deletion logic,
+# Entry point for the script. Handles library section iteration, scoring, deletion logic,
 # and outputs summary results.
 ############################################################
 
 
 if __name__ == "__main__":
-    print(r"""
-       _                 _                   __ _           _
- _ __ | | _____  __   __| |_   _ _ __   ___ / _(_)_ __   __| | ___ _ __
-| '_ \| |/ _ \ \/ /  / _` | | | | '_ \ / _ \ |_| | '_ \ / _` |/ _ \ '__|
-| |_) | |  __/>  <  | (_| | |_| | |_) |  __/  _| | | | | (_| |  __/ |
-| .__/|_|\___/_/\_\  \__,_|\__,_| .__/ \___|_| |_|_| |_|\__,_|\___|_|
-|_|                             |_|
-
-#########################################################################
-# Maintainer:    hellblazer315                                          #
-# Current URL:    https://github.com/hellblazer315/plex_dupefinder      #
-# Original Author:   l3uddz                                             #
-# Source URL:      https://github.com/l3uddz/plex_dupefinder            #
-# --                                                                    #
-#         Part of the Cloudbox project: https://cloudbox.works          #
-#########################################################################
-#                   GNU General Public License v3.0                     #
-#########################################################################
-""")
-    print("Initialized")
-    # Process command-line arguments
-    # Create argument parser
-    parser = argparse.ArgumentParser(
-        description='Find duplicate media in your Plex Library and remove lowest-rated (based on user-specified scoring) versions.')
-    # Add arguments
-    parser.add_argument('--dry-run', action='store_true', help='Simulate deletions without making actual changes. Temporarily sets DRY_RUN.')
-    parser.add_argument('--skip-other-dupes', action='store_true', help='Skip interactive or automatic deletion logic for other dupes. Temporarily sets SKIP_OTHER_DUPES')
-    parser.add_argument('--delete', action='store_true', help='Really delete files. Also needs DRY_RUN set to false in config.json. Without this option every run is a dry run.')
-    parser.add_argument('--auto', action='store_true', help='Decide without prompting. Temporarily sets AUTO_DELETE; does not allow deletions by itself.')
-    parser.add_argument('--csv', nargs='?', const='', metavar='PATH', help='Write a CSV report, by default to reports/<time>.csv.')
-    parser.add_argument('--json', nargs='?', const='', metavar='PATH', help='Write a JSON report, by default to reports/<time>.json.')
-    # Parse the arguments
-    args = parser.parse_args()
-    # Override config values if arguments passed
-    if args.delete and not args.dry_run and cfg['RUNTIME']['DRY_RUN']:
-        print("--delete ignored: DRY_RUN is true in config.json")
-    if args.dry_run or not args.delete:
-        cfg['RUNTIME']['DRY_RUN'] = True
-    if args.auto:
-        cfg['RUNTIME']['AUTO_DELETE'] = True
-    if args.skip_other_dupes:
-        cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
-
-    # Runs must not overlap. The lock is next to the script, so containers sharing the folder
-    # see it too. It is released when the script exits.
-    # Windows has no fcntl, so runs are not guarded there.
-    run_lock = open(os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'plex_dupefinder.lock'), 'w')
-    try:
-        if fcntl:
-            fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        print("Stopping: another run is still active.")
-        sys.exit(3)
-
     print("DRY RUN: nothing will be deleted" if cfg['RUNTIME']['DRY_RUN'] else "LIVE RUN: files will be deleted")
 
     # Stop before doing anything if Sonarr/Radarr is enabled but not answering
@@ -745,7 +778,7 @@ if __name__ == "__main__":
         sys.exit(2)
 
     report = Report(cfg['RUNTIME']['DRY_RUN'], cfg['PLEX']['LIBRARIES'],
-                    report_path(args.csv, 'csv'), report_path(args.json, 'json'))
+                    report_path(args.csv, 'csv'), report_path(args.json, 'json'), server_name)
 
     process_later = {} # Queue of media items to decide on after scanning, by Plex key
 

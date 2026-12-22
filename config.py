@@ -27,7 +27,8 @@ base_config = {
     'PLEX': {  # Overarching category for Plex server settings
         'LIBRARIES': {},  # Plex libraries to scan (e.g., ['Movies', 'TV'])
         'SERVER_URL': 'https://plex.your-server.com',  # Plex server URL (https/http)
-        'AUTH_TOKEN': ''  # Plex API token (fetched via login or manually set)
+        'AUTH_TOKEN': '',  # Plex API token (fetched via login or manually set)
+        'SERVERS': []  # Several servers: [{'NAME': 'one', 'SERVER_URL': '...', 'AUTH_TOKEN': '...', 'LIBRARIES': [...]}]
     },
     'SCORING': {  # Overarching category for enabling/disabling various scoring options
         'VIDEO_HEIGHT_MULTIPLIER': 2,  # Used in scoring: height (in pixels) * multiplier
