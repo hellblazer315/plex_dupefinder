@@ -6,8 +6,8 @@ from datetime import datetime, timezone
 
 from plan import report_path
 
-# What helps a person decide comes first. review_reason is left empty, for the reviewer's own notes.
-FIELDS = ["server_group", "servers", "library", "title", "outcome", "action", "reason", "review_reason", "file",
+# What helps a person decide comes first
+FIELDS = ["server_group", "servers", "library", "title", "outcome", "action", "reason", "file",
           "arr_custom_format_score", "dupefinder_score", "duration_min", "bitrate_mbps", "size_gb", "quality",
           "resolution", "video_codec", "audio_channels", "audio_codec", "size_bytes", "width", "height",
           "bitrate_kbps", "duration_ms", "scoring_name", "release_group", "arr_tracked", "group_source",
