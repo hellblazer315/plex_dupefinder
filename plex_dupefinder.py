@@ -21,7 +21,7 @@ except ImportError:  # Windows
 # === Import Project Config ===
 from config import cfg
 from arr import ArrClient, ArrError
-from conflicts import decide_by_score, decide_with_arr, keep, review
+from conflicts import decide_by_score, decide_with_arr, keep, mark_tracked, review
 from mirrors import Listing, combine, inside_library, single
 from plan import Plan, PlanError, copy_key, plan_servers, read_plan, related_titles, report_path
 from report import Report
@@ -309,14 +309,22 @@ def get_score(media_info):
 
     return int(score)
 
+def plex_ids(item):
+    """The ids Plex has for a movie or show: {'tvdb': '1', 'tmdb': '2', 'imdb': 'tt3'}."""
+    pairs = (guid.id.split("?")[0].partition("://") for guid in safe_getattr(item, 'guids', default=[]))
+    return {site: value for site, _, value in pairs if site in ('tvdb', 'tmdb', 'imdb') and value}
+
+
 def get_item_metadata(server, item):
     metadata = {
         'media_type': safe_getattr(item, 'type', default=None, label="Media item has no type"),
         'tmdb_id': 0,
-        'tvdb_id': 0
+        'tvdb_id': 0,
+        'ids': {}
     }
 
     if item.type == 'movie':
+        metadata['ids'] = plex_ids(item)
         guids = safe_getattr(item, 'guids', default=[], label="Media item has no guids")
         for guid in guids:
             if guid.id.startswith("tmdb://"):
@@ -331,22 +339,14 @@ def get_item_metadata(server, item):
         metadata['season_number'] = safe_getattr(item, 'parentIndex', default=None)
         metadata['episode_number'] = safe_getattr(item, 'index', default=None)
 
-        if series_key in server.series:
-            metadata['tvdb_id'] = server.series[series_key]
-        else:
+        if series_key not in server.series:
             try:
-                series = server.plex.fetchItem(series_key)
-                for guid in series.guids:
-                    if guid.id.startswith("tvdb://"):
-                        try:
-                            tvdb_id = int(guid.id.replace("tvdb://", "").split("?")[0])
-                            server.series[series_key] = tvdb_id
-                            metadata['tvdb_id'] = tvdb_id
-                            break
-                        except ValueError:
-                            log.warning(f"Failed to extract TVDB ID from series guid: {guid.id}", extra=log_tz)
+                server.series[series_key] = plex_ids(server.plex.fetchItem(series_key))
             except Exception:
-                log.exception("Unable to retrieve series TVDB ID for item: %r", item.title, extra=log_tz)
+                log.exception("Unable to retrieve the ids of the series for item: %r", item.title, extra=log_tz)
+        metadata['ids'] = server.series.get(series_key, {})
+        tvdb_id = metadata['ids'].get('tvdb', '')
+        metadata['tvdb_id'] = int(tvdb_id) if tvdb_id.isdecimal() else 0
 
     return metadata
 
@@ -376,6 +376,7 @@ def get_media_info(item, item_metadata):
         'media_type': 'Unknown',
         'tmdb_id': 0,
         'tvdb_id': 0,
+        'ids': {},
         'series_key': 0,
         'season_number': 0,
         'episode_number': 0
@@ -391,6 +392,7 @@ def get_media_info(item, item_metadata):
     info['video_duration'] = safe_getattr(item, 'duration', default=0, label="Media item has no duration")
     info['audio_codec'] = safe_getattr(item, 'audioCodec', default='Unknown', label="Media item has no audioCodec")
     info['media_type'] = item_metadata.get('media_type', 'Unknown') if item_metadata else 'Unknown'
+    info['ids'] = item_metadata.get('ids', {}) if item_metadata else {}
     if info['media_type'] == 'movie':
         # Extract Movie specific metadata
         info['tmdb_id'] = item_metadata.get('tmdb_id', 0) if item_metadata else 0
@@ -892,18 +894,20 @@ def hand_over_tracking(parts, check, clients, rescans):
     if not client:
         return None
     owner, tracked = client.lookup(next(iter(parts.values())))
-    name = os.path.basename(tracked['relativePath']) if tracked else None
-    for info in parts.values():
-        info['arr_tracked'] = bool(name) and any(os.path.basename(f) == name for f in info['file'])
-    if not any(parts[i]['arr_tracked'] for i in check['delete']):
+    mark_tracked(parts, tracked)
+    if not check['delete'] or (tracked and not any(parts[i]['arr_tracked'] for i in check['delete'])):
         return None
+    if not tracked and not (cfg['SCORING']['CONFLICTS']['IMPORT_KEPT_FILE'] and len(check['keep']) == 1
+                            and client.knows(next(iter(parts.values())), owner)):
+        return None  # no file to replace, and nothing that can be imported
     if not cfg['SCORING']['CONFLICTS']['IMPORT_KEPT_FILE']:
         return "%s tracks this file and may download the title again" % client.kind
     if len(check['keep']) != 1:
         raise ArrError("more than one copy is marked keep, so it is not clear which one %s should track" % client.kind)
     kept = parts[check['keep'][0]]
     if cfg['RUNTIME']['DRY_RUN']:
-        client.import_candidate(kept, owner, tracked)
+        # The preview of an edited report is the last look before deleting, so there every file is checked in full
+        (client.import_candidate if args.apply else client.expect_import)(kept, owner, tracked)
         return "would import the kept file into %s first" % client.kind
     client.import_file(kept, owner, tracked)
     rescans.add((client, owner['id']))
@@ -912,21 +916,17 @@ def hand_over_tracking(parts, check, clients, rescans):
     return "imported the kept file into %s" % client.kind
 
 
-def apply_plan(plan, titles, clients, report):
+def rescan_titles(rescans):
+    """Let Sonarr/Radarr look again at the titles whose tracked file was replaced: {(client, series or movie id)}."""
+    for client, title_id in rescans:
+        try:
+            client.rescan(title_id)
+        except ArrError as e:
+            print("⚠️ Rescan it in %s yourself: %s" % (client.kind, e))
+
+
+def apply_plan(plan, titles, clients, report, rescans):
     """Delete what an edited report says. A title with any problem is left alone completely."""
-    rescans = set()  # (client, series or movie id) whose tracked file was replaced
-    try:
-        apply_titles(plan, titles, clients, report, rescans)
-    finally:
-        for client, title_id in rescans:
-            try:
-                client.rescan(title_id)
-            except ArrError as e:
-                print("⚠️ Rescan it in %s yourself: %s" % (client.kind, e))
-
-
-def apply_titles(plan, titles, clients, report, rescans):
-    """Go through the titles of apply_plan."""
     by_key = {title.key: title for title in titles}
     checks = {key: plan.title(title.parts) for key, title in by_key.items()}
     listed = {name: {t.key: t.on(name) for t in titles if t.on(name)} for name in servers}
@@ -1195,9 +1195,10 @@ if __name__ == "__main__":
     ############################################################
 
     completed = False
+    rescans = set()
     try:
         if args.apply:
-            apply_plan(Plan(plan_rows, run_name, args.only_edited), titles, arr_clients, report)
+            apply_plan(Plan(plan_rows, run_name, args.only_edited), titles, arr_clients, report, rescans)
         for title in [] if args.apply else titles:
             section, item = title.section, title.name
             for name, listing in title.listings.items():
@@ -1275,12 +1276,19 @@ if __name__ == "__main__":
                 problem = "the copy to keep is not on %s" % name
             if not problem and not cfg['RUNTIME']['DRY_RUN']:
                 problem = check_servers(title, [keep_id], unwanted)
+            reason = decision['reason']
+            if not problem and cfg['SCORING']['CONFLICTS']['IMPORT_KEPT_FILE']:
+                try:
+                    note = hand_over_tracking(parts, {'keep': [keep_id], 'delete': unwanted}, arr_clients, rescans)
+                    reason += "; " + note if note else ""
+                except ArrError as e:
+                    problem = "%s, but the copy to keep cannot be imported: %s" % (reason, e)
             if problem:
                 print("🔎 Needs review, nothing removed: %s" % problem)
                 log.info("Needs review: %r - %s", item, problem, extra=log_tz)
                 report.add(section, item, parts, 'review', problem, {}, keep_id)
                 continue
-            print("✅ Keeping %s 🆔%d (%s)" % (parts[keep_id]['file_short'], keep_id, decision['reason']))
+            print("✅ Keeping %s 🆔%d (%s)" % (parts[keep_id]['file_short'], keep_id, reason))
             write_decision(title=item, keeping=parts[keep_id])
             actions, failed = {keep_id: 'keep'}, []
             try:
@@ -1296,13 +1304,14 @@ if __name__ == "__main__":
             finally:
                 # Copies not reached because of an interrupt are reported as skipped
                 actions = {i: actions.get(i, 'skipped') for i in parts}
-                report.add(section, item, parts, 'resolved', decision['reason'] + failure_note(failed), actions, keep_id)
+                report.add(section, item, parts, 'resolved', reason + failure_note(failed), actions, keep_id)
         completed = True
     except KeyboardInterrupt:
         print("\n⛔️ Process interrupted by user.")
     except EOFError:
         print("\n⛔️ No input available. Use --auto to run without prompts.")
     finally:
+        rescan_titles(rescans)
         # Print/log final stats
         would = "Would delete" if cfg['RUNTIME']['DRY_RUN'] else "Deleted"
         summary = "%s: %d files, %.2f GB. Needs review: %d titles." % (

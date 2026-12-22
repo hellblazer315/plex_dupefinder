@@ -54,7 +54,7 @@ class Server:
         self.url, self.token, self.libraries = (
             own.get(key) or plex_cfg[key] for key in ("SERVER_URL", "AUTH_TOKEN", "LIBRARIES"))
         self.plex = None  # the connection
-        self.series = {}  # series key -> TVDB id
+        self.series = {}  # series key -> {'tvdb': id, ...}
         self.roots = []  # library folders
 
 

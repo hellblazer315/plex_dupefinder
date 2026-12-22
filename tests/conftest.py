@@ -59,10 +59,15 @@ class World:
     def __init__(self, folder):
         self.dir = folder
         self.items, self.tracked, self.deleted, self.answers = [], None, [], []
+        self.show_ids = ["tvdb://123"]  # what Plex knows about the show
+        self.series = {}  # changes to the show in Sonarr
+        self.parsed_series = {"id": 5}  # the show a file name belongs to
         self.fail = {}  # Sonarr/Radarr path -> HTTP status
         self.plex_error = None
         self.calls = []  # every change, in order: ("POST", command) or ("DELETE", media id)
         self.library = "/data/Show"  # the title's folder as Sonarr/Radarr sees it
+        self.full_checks = 0  # times manual import was asked about a file
+        self.parsed_episodes = [{"seasonNumber": 1, "episodeNumber": n} for n in (1, 2)]  # what a file name covers
         self.candidate = {}  # changes to what manual import answers
         self.known = []  # records of files that are not tracked
         self.episode_files = {}  # episode number -> file id, when not the tracked one
@@ -83,9 +88,10 @@ class World:
         if path == "parse":
             group, formats = formats_for(params["title"])
             info = {"releaseGroup": group, "quality": {"quality": {"name": "WEBDL-1080p"}}}
-            return Response({"series": {"id": 5}, "movie": {"id": 5}, "parsedEpisodeInfo": info,
-                             "parsedMovieInfo": info, "customFormats": [{"name": f} for f in formats]})
+            return Response({"series": self.parsed_series, "movie": {"id": 5}, "parsedEpisodeInfo": info,
+                             "parsedMovieInfo": info, "episodes": self.parsed_episodes, "customFormats": [{"name": f} for f in formats]})
         if path == "manualimport":
+            self.full_checks += 1
             relative = params["folder"].replace(self.library + "/", "")
             on_disk = [c.parts[0] for i in self.items for c in i.media if c.parts[0].file.endswith("/Show/" + relative)]
             return Response([{"path": params["folder"], "size": p.size, "releaseGroup": None, "indexerFlags": 0,
@@ -104,7 +110,7 @@ class World:
         return Response({
             "system/status": {},
             "qualityprofile": [{"id": 1, "formatItems": [{"name": n, "score": s} for n, s in SCORES.items()]}],
-            "series": [{"id": 5, "path": self.library, "tvdbId": 123, "qualityProfileId": 1}],
+            "series": [{"id": 5, "path": self.library, "tvdbId": 123, "title": "Show", "qualityProfileId": 1, **self.series}],
             "movie": [{"id": 5, "path": self.library, "tmdbId": 77, "qualityProfileId": 1, "hasFile": bool(files),
                        "movieFileId": 3 if files else 0}],
             "episode": [{"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "episodeFileId": self.episode_files.get(n, 3)}
@@ -118,6 +124,7 @@ class World:
         if "command" in self.fail:
             return Response(None, self.fail["command"])
         if json["name"] == "ManualImport" and self.obeys:
+            self.episode_files = {n: i for n, i in self.episode_files.items() if i}  # none is without a file now
             name = os.path.basename(json["files"][0]["path"])
             self.tracked = next(c.parts[0] for i in self.items for c in i.media if c.parts[0].file.endswith("/" + name))
         return Response({"id": 7, "status": "queued"}, 201)
@@ -135,7 +142,7 @@ class World:
     def fetch(self, key):
         """What Plex answers for one item: a series by its number, a title by its key."""
         if isinstance(key, int):
-            return NS(guids=[NS(id="tvdb://123")])
+            return NS(guids=[NS(id=i) for i in self.show_ids])
         left = [c for i in self.items if i.key == key for c in i.media if c.id not in self.gone]
         if not left:
             raise NotFound(key)
