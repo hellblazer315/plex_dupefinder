@@ -12,6 +12,11 @@ from tabulate import tabulate
 from datetime import datetime
 from pytz import timezone
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+
 # === Import Project Config ===
 from config import cfg
 from arr import ArrClient, ArrError
@@ -716,6 +721,17 @@ if __name__ == "__main__":
         cfg['RUNTIME']['AUTO_DELETE'] = True
     if args.skip_other_dupes:
         cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
+
+    # Runs must not overlap. The lock is next to the script, so containers sharing the folder
+    # see it too. It is released when the script exits.
+    # Windows has no fcntl, so runs are not guarded there.
+    run_lock = open(os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'plex_dupefinder.lock'), 'w')
+    try:
+        if fcntl:
+            fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Stopping: another run is still active.")
+        sys.exit(3)
 
     print("DRY RUN: nothing will be deleted" if cfg['RUNTIME']['DRY_RUN'] else "LIVE RUN: files will be deleted")
 

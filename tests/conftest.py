@@ -59,6 +59,7 @@ class World:
         self.items, self.tracked, self.deleted, self.answers = [], None, [], []
         self.fail = {}  # Sonarr/Radarr path -> HTTP status
         self.plex_error = None
+        self.keep_lock = False
 
     def track(self, copy):
         """Make this the file Sonarr/Radarr knows."""
@@ -136,6 +137,8 @@ class World:
         report = self.dir / "out.json"
         report.unlink(missing_ok=True)
         args = ("--json", str(report)) + args
+        if not self.keep_lock:  # an earlier run in this process may still hold it
+            (self.dir / "plex_dupefinder.lock").unlink(missing_ok=True)
         output = io.StringIO()
         with mock.patch("plexapi.server.PlexServer", self.plex), \
                 mock.patch("requests.get", self.get), mock.patch("requests.delete", self.delete), \

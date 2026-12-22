@@ -28,11 +28,11 @@ COPY requirements.txt /requirements.txt
 # Install Python dependencies from requirements.txt
 RUN pip install --no-cache-dir -r /requirements.txt
 
-# Create a symbolic link from /app/plex_dupefinder.py to /plex_dupefinder
-RUN ln -s /app/plex_dupefinder.py /plex_dupefinder
+# Make the tool available as a command: docker exec -it plex_dupefinder dupefinder
+RUN ln -s /app/plex_dupefinder.py /usr/local/bin/dupefinder
 
 # Define a volume for the Python application
 VOLUME /app
 
-# Define default command
-ENTRYPOINT ["/plex_dupefinder"]
+# Run the tool once and exit. docker-compose.yml replaces this to keep the container up.
+ENTRYPOINT ["dupefinder"]
