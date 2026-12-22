@@ -90,6 +90,12 @@ class ArrClient:
             return None, None
         # The file inside /movie always reports a custom format score of 0; /moviefile is correct.
         files = self.get("moviefile", movieId=movies[0]["id"]) if movies[0].get("hasFile") else []
+        # Radarr can hold records for several files of one movie. Only movieFileId says which is current.
+        current = movies[0].get("movieFileId")
+        if current:
+            files = [f for f in files if f["id"] == current]
+        if len(files) > 1 or (current and not files):
+            raise ArrError("radarr does not say which file it tracks")
         return movies[0], files[0] if files else None
 
     def _lookup_episode(self, part_info):

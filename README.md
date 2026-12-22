@@ -357,6 +357,7 @@ Runs are dry runs by default. To see what would be removed and save a report:
 
 ```
 plex_dupefinder --auto --csv --json
+plex_dupefinder --apply plan.csv   # preview an edited report
 ```
 
 To really delete, set `DRY_RUN` to `false` in `config.json` and add `--delete`. See [NewFeatures_README.md](NewFeatures_README.md) for details.

@@ -4,6 +4,7 @@ This document outlines the additional features added to the Plex Dupefinder Pyth
 
 - [Dry Run Option](#dry-run-option)
 - [CSV and JSON Reports](#csv-and-json-reports)
+- [Applying an Edited Report](#applying-an-edited-report)
 - [Several Plex Servers](#several-plex-servers)
 - [Prevent Plex Optimized Versions](#preventing-plex-optimized-versions)
 - [Handle Unavailable Files](#handling-unavailable-media-files)
@@ -37,6 +38,38 @@ There is one CSV row per file. The `action` column is one of:
 | `deleted` / `delete_failed` | Real run: the result |
 | `review` | Not clear-cut, nothing removed. See `reason` |
 | `skipped` | Left alone: your choice, `SKIP_LIST`, or an interrupted run |
+
+## Applying an Edited Report
+
+Let the tool write a report, change what you disagree with, and give it back:
+
+1. `plex_dupefinder --auto --csv plan.csv`
+2. Edit the `action` column. Leave the other columns as they are.
+3. `plex_dupefinder --apply plan.csv` shows what would happen. Nothing is deleted.
+4. `plex_dupefinder --apply plan.csv --delete` carries it out. `DRY_RUN` must be `false` in `config.json`, as always.
+
+| Action in the file | What happens |
+|---|---|
+| `keep` | The copy stays. Every title needs at least one before anything in it is deleted |
+| `delete` or `would_delete` | The copy is deleted |
+| `review`, `skipped`, empty, or no row | Left alone |
+
+`would_delete` is what the tool wrote itself, so an unedited report carries out the tool's own decisions. Add `--only-edited` to delete only the rows you marked `delete`. That way you can work through a long report in batches.
+
+Nothing is scored again. Before deleting, each file is checked in Plex once more, and the title is left alone and reported when:
+
+- a path or size no longer matches the report, or a file is missing
+- no copy marked `keep` is left
+- Plex listed the copies as different titles when the report was made
+- a deleted file has the same name and size as a kept one, as it may be the same file
+- a deleted file also holds another episode that has no kept copy
+- the file is in `SKIP_LIST`
+
+A file with a mistake in it, such as an unknown action or a missing column, is refused before anything is deleted. JSON reports work too. In Excel, save as **CSV UTF-8**.
+
+If Radarr/Sonarr is enabled and tracks a file you delete, you get a warning, because it may download the title again.
+
+With several servers, each server only gets the rows with its name in the `server` column.
 
 ## Several Plex Servers
 

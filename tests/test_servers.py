@@ -141,3 +141,14 @@ def test_server_settings_fall_back_to_the_shared_ones():
             "SERVERS": [{"NAME": "a", "SERVER_URL": "u", "LIBRARIES": ["B"]}]}
     select_server(plex, "a")
     assert (plex["SERVER_URL"], plex["AUTH_TOKEN"], plex["LIBRARIES"]) == ("u", "t", ["B"])
+
+
+def test_edited_report_for_two_servers(run, tmp_path):
+    """Both reports in one file. Each server only gets its own rows."""
+    run("--auto", "--csv", str(tmp_path / "out.csv"))
+    one, two = ((tmp_path / ("out-%s.csv" % n)).read_text(encoding="utf-8-sig") for n in ("one", "two"))
+    plan = tmp_path / "plan.csv"
+    plan.write_text(one + two.split("\n", 1)[1].replace("would_delete", "review"), encoding="utf-8-sig")
+    result = run("--apply", str(plan), "--delete", dry=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert [[p for _, p in s.deleted] for s in result.servers] == [["/library/metadata/9/media/2"], []]
