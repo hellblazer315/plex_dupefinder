@@ -73,11 +73,16 @@ To preserve the locally-built image when running `docker system prune`, follow t
 
 ## Running the Docker Container
 
-The container stays up but idle. Starting or restarting it never runs the tool; you run it with `docker exec`, on a schedule, or both.
+There are two ways to run it, using the same image:
 
-It runs as a non-root user (1000 by default) with a read-only filesystem. Only the `app/` folder is mounted, never your media: deletions go through Plex. If you ran an older image, its log files belong to root, so first run `sudo chown 1000:1000 *.log` (or your own user) in `app/`.
+| | Starts with | What it does |
+|---|---|---|
+| **Stay up** | `docker compose up -d` | Waits, idle. You run the tool with `docker exec`, on a schedule, or both |
+| **One shot** | `docker compose run` or `docker run` | Runs the tool once and exits |
 
-> **Rebuild the image before using a restart policy.** Images built before this change run the tool every time they start.
+### Staying Up
+
+Starting or restarting this container never runs the tool. It runs as a non-root user (1000 by default) with a read-only filesystem. Only the `app/` folder is mounted, never your media: deletions go through Plex. If you ran an older image, its log files belong to root, so first run `sudo chown 1000:1000 *.log` (or your own user) in `app/`.
 
 1. Start it from the `app/` directory. It joins an existing Docker network, `media` by default, which should be the one Sonarr and Radarr are on. To change the network or the user, create a `.env` file next to `docker-compose.yml`:
    ```
@@ -93,22 +98,41 @@ It runs as a non-root user (1000 by default) with a read-only filesystem. Only t
 
 3. Do a dry run and write both reports to `app/reports/`:
    ```
-   docker exec plex_dupefinder plex_dupefinder --auto --csv --json
+   docker exec plex_dupefinder dupefinder --auto --csv --json
    ```
 
 4. To choose copies yourself, leave out `--auto`, set `AUTO_DELETE` to `false` and add `-it`:
    ```
-   docker exec -it plex_dupefinder plex_dupefinder --csv
+   docker exec -it plex_dupefinder dupefinder --csv
    ```
 
 5. To really delete, set `DRY_RUN` to `false` in `config.json` **and** add `--delete`:
    ```
-   docker exec -it plex_dupefinder plex_dupefinder --auto --delete --csv --json
+   docker exec -it plex_dupefinder dupefinder --auto --delete --csv --json
    ```
+
+### Running Once
+
+With Compose, which uses the same network, user and restrictions as above:
+
+```
+docker compose build
+docker compose run --rm --entrypoint dupefinder plex_dupefinder --auto --csv --json
+```
+
+Or with plain Docker, from the `app/` directory:
+
+```
+docker run --rm -it --user 1000:1000 --network media -v "$PWD:/app" plex_dupefinder --auto --csv --json
+```
+
+- Options go at the end, as above. To really delete, the same rule applies: `DRY_RUN` set to `false` **and** `--delete`.
+- From cron or a script, leave out `-it` and keep `--auto`, because nobody is there to answer questions.
+- Do not add a restart policy to a one-shot container. It would run the tool again each time it exits.
 
 ## Running on a Schedule
 
-Set `SCHEDULE` in `docker.env` to a cron expression, then run `docker compose up -d`. For Mondays at 04:00:
+This needs the container that stays up. Set `SCHEDULE` in `docker.env` to a cron expression, then run `docker compose up -d`. For Mondays at 04:00:
 
 ```
 SCHEDULE=0 4 * * 1
@@ -116,4 +140,4 @@ SCHEDULE=0 4 * * 1
 
 Scheduled runs only write CSV and JSON reports. They never delete, whatever `config.json` says. `docker logs plex_dupefinder` shows the next run. Leave `SCHEDULE` empty to run only on demand.
 
-Only one run can be active at a time; a second one stops with a message.
+Only one run can be active at a time, across every container and local run that uses the same `app/` folder. A second one stops with a message.

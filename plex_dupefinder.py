@@ -7,7 +7,6 @@ import os
 import sys
 import time
 import argparse
-import tempfile
 from fnmatch import fnmatch
 from tabulate import tabulate
 from datetime import datetime
@@ -723,9 +722,10 @@ if __name__ == "__main__":
     if args.skip_other_dupes:
         cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
 
-    # Manual and scheduled runs must not overlap. The lock is released when the script exits.
+    # Runs must not overlap. The lock is next to the script, so containers sharing the folder
+    # see it too. It is released when the script exits.
     # Windows has no fcntl, so runs are not guarded there.
-    run_lock = open(os.path.join(tempfile.gettempdir(), 'plex_dupefinder.lock'), 'w')
+    run_lock = open(os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'plex_dupefinder.lock'), 'w')
     try:
         if fcntl:
             fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

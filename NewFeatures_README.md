@@ -126,4 +126,4 @@ These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.j
 - More titles go to review instead of being decided automatically, with or without Radarr/Sonarr. Among them are tied scores, copies with the same name and size, copies whose folder names carry different IDs or years, and copies with different runtimes.
 - If the file Radarr/Sonarr tracks is not the better copy, the title goes to review. Set `ALWAYS_KEEP_TRACKED` to `true` to keep the tracked file as before.
 - Titles Radarr/Sonarr has no file for now go to review. Set `UNTRACKED_USES_SCORE` to `true` to score them as before.
-- The Docker container no longer runs the tool on start. See [Dockerfile_README.md](Dockerfile_README.md).
+- `docker run` still runs the tool once and exits. The new `docker-compose.yml` keeps a container up instead. Inside the image the command is now `dupefinder`, not `/plex_dupefinder`. See [Dockerfile_README.md](Dockerfile_README.md).

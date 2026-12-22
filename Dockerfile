@@ -28,11 +28,11 @@ COPY requirements.txt /requirements.txt
 # Install Python dependencies from requirements.txt
 RUN pip install --no-cache-dir -r /requirements.txt
 
-# Make the tool available as a command: docker exec -it plex_dupefinder plex_dupefinder
-RUN ln -s /app/plex_dupefinder.py /usr/local/bin/plex_dupefinder
+# Make the tool available as a command: docker exec -it plex_dupefinder dupefinder
+RUN ln -s /app/plex_dupefinder.py /usr/local/bin/dupefinder
 
 # Define a volume for the Python application
 VOLUME /app
 
-# Stay up. Nothing runs on start: use docker exec, or set SCHEDULE for report-only runs.
-CMD ["python", "/app/scheduler.py"]
+# Run the tool once and exit. docker-compose.yml replaces this to keep the container up.
+ENTRYPOINT ["dupefinder"]

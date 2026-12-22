@@ -3,6 +3,9 @@ services:
     build: .
     image: plex_dupefinder
     container_name: plex_dupefinder
+    # Stay up. Nothing runs on start: use docker exec, or set SCHEDULE for report-only runs.
+    # The image itself runs the tool once and exits.
+    entrypoint: ["python", "/app/scheduler.py"]
     init: true
     restart: unless-stopped
     env_file: docker.env

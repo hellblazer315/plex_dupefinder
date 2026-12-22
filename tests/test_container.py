@@ -7,10 +7,10 @@ import pytest
 import scheduler
 
 
-def test_second_run_is_refused(pair, tmp_path):
+def test_second_run_is_refused(pair):
     fcntl = pytest.importorskip("fcntl")
-    pair.lock_dir = str(tmp_path)
-    with open(tmp_path / "plex_dupefinder.lock", "w") as fp:
+    pair.keep_lock = True
+    with open(pair.dir / "plex_dupefinder.lock", "w") as fp:
         fcntl.flock(fp, fcntl.LOCK_EX)
         assert pair.live() == [] and pair.code == 3
 

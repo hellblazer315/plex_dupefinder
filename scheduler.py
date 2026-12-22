@@ -28,7 +28,7 @@ def main():
     schedule = os.environ.get("SCHEDULE", "").strip()
     if not schedule:
         print("Ready. No SCHEDULE set, so nothing runs until you use: "
-              "docker exec plex_dupefinder plex_dupefinder --auto --csv --json", flush=True)
+              "docker exec plex_dupefinder dupefinder --auto --csv --json", flush=True)
         while True:
             signal.pause()
     if not croniter.is_valid(schedule):

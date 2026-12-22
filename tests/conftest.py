@@ -6,7 +6,6 @@ import os
 import runpy
 import shutil
 import sys
-import tempfile
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -60,7 +59,7 @@ class World:
         self.items, self.tracked, self.deleted, self.answers = [], None, [], []
         self.fail = {}  # Sonarr/Radarr path -> HTTP status
         self.plex_error = None
-        self.lock_dir = None
+        self.keep_lock = False
 
     def track(self, copy):
         """Make this the file Sonarr/Radarr knows."""
@@ -138,11 +137,12 @@ class World:
         report = self.dir / "out.json"
         report.unlink(missing_ok=True)
         args = ("--json", str(report)) + args
+        if not self.keep_lock:  # an earlier run in this process may still hold it
+            (self.dir / "plex_dupefinder.lock").unlink(missing_ok=True)
         output = io.StringIO()
         with mock.patch("plexapi.server.PlexServer", self.plex), \
                 mock.patch("requests.get", self.get), mock.patch("requests.delete", self.delete), \
                 mock.patch("builtins.input", answer), mock.patch("time.sleep"), \
-                mock.patch.object(tempfile, "tempdir", self.lock_dir or tempfile.mkdtemp(dir=self.dir)), \
                 mock.patch.object(sys, "argv", [script, *args]), \
                 contextlib.redirect_stdout(output), pytest.raises(SystemExit) as stop:
             runpy.run_path(script, run_name="__main__")

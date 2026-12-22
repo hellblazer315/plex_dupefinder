@@ -20,6 +20,9 @@ __pycache__/
 # logs
 *.log*
 
+# run lock
+plex_dupefinder.lock
+
 # reports
 reports/
 
