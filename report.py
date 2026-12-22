@@ -4,11 +4,14 @@ import json
 import os
 from datetime import datetime, timezone
 
-FIELDS = ["server", "library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
-          "file", "size_bytes", "resolution", "width", "height", "video_codec", "bitrate_kbps",
-          "audio_codec", "audio_channels", "duration_ms", "arr_tracked", "quality", "release_group",
-          "group_source", "custom_format_score", "custom_formats", "scoring_name",
-          "dupefinder_score", "plex_media_id", "plex_key"]
+from plan import report_path
+
+# What helps a person decide comes first
+FIELDS = ["server_group", "servers", "library", "title", "outcome", "action", "reason", "file",
+          "arr_custom_format_score", "dupefinder_score", "duration_min", "bitrate_mbps", "size_gb", "quality",
+          "resolution", "video_codec", "audio_channels", "audio_codec", "size_bytes", "width", "height",
+          "bitrate_kbps", "duration_ms", "scoring_name", "release_group", "arr_tracked", "group_source",
+          "custom_formats", "media_type", "recommended_keep", "plex_media_id", "plex_key"]
 
 
 def _cell(value):
@@ -20,11 +23,20 @@ def _cell(value):
     return value
 
 
+def media_ids(media_id, info):
+    """The Plex id of a copy, for mirrored servers one for each: 'one:12 | two:34'."""
+    if "label" in info:
+        return " | ".join("%s:%s" % on for on in info["on"].items())
+    return media_id
+
+
 class Report:
-    def __init__(self, dry_run, libraries, csv_path=None, json_path=None, server=None):
+    def __init__(self, dry_run, libraries, csv_path=None, json_path=None, server_group=None, servers=()):
         self.paths = {"csv": csv_path, "json": json_path}
-        self.server = server
-        self.meta = {"server": server, "started": self._now(), "dry_run": dry_run, "libraries": list(libraries)}
+        self.server_group = server_group
+        self.meta = {"server_group": server_group, "started": self._now(), "dry_run": dry_run, "libraries": list(libraries)}
+        if len(servers) > 1:
+            self.meta["servers"] = list(servers)
         self.titles = []
 
     @staticmethod
@@ -37,32 +49,32 @@ class Report:
         for media_id, info in parts.items():
             rating = info.get("rating") or {}
             files.append({
+                "servers": [name for name in info.get("on", ()) if name],
                 "action": actions.get(media_id, outcome),
-                "recommended_keep": media_id == recommended,
-                "file": info["file"],
-                "size_bytes": info["file_size"],
+                "file": report_path(info),
+                "arr_custom_format_score": rating.get("custom_format_score"),
+                "dupefinder_score": info.get("score"),
+                "quality": rating.get("quality"),
                 "resolution": info["video_resolution"],
+                "video_codec": info["video_codec"],
+                "audio_channels": info["main_audio_channels"],
+                "audio_codec": info["audio_codec"],
+                "size_bytes": info["file_size"],
                 "width": info["video_width"],
                 "height": info["video_height"],
-                "video_codec": info["video_codec"],
                 "bitrate_kbps": info["video_bitrate"],
-                "audio_codec": info["audio_codec"],
-                "audio_channels": info["main_audio_channels"],
                 "duration_ms": info["video_duration"],
-                "arr_tracked": info.get("arr_tracked"),
-                "quality": rating.get("quality"),
-                "release_group": rating.get("group"),
-                "group_source": rating.get("group_source"),
-                "custom_format_score": rating.get("custom_format_score"),
-                "custom_formats": rating.get("custom_formats", []),
                 "scoring_name": rating.get("scoring_name"),
-                "dupefinder_score": info.get("score"),
-                "plex_media_id": media_id,
-                "plex_key": info["show_key"],
+                "release_group": rating.get("group"),
+                "arr_tracked": info.get("arr_tracked"),
+                "group_source": rating.get("group_source"),
+                "custom_formats": rating.get("custom_formats", []),
+                "recommended_keep": media_id == recommended,
+                "plex_media_id": media_ids(media_id, info),
+                "plex_key": info.get("title_key") or info["show_key"],
             })
-        self.titles.append({"library": library, "title": title,
-                            "media_type": next(iter(parts.values()))["media_type"],
-                            "outcome": outcome, "reason": reason, "files": files})
+        self.titles.append({"library": library, "title": title, "outcome": outcome, "reason": reason,
+                            "media_type": next(iter(parts.values()))["media_type"], "files": files})
 
     def write(self, completed):
         """Write the requested files and return their paths."""
@@ -87,8 +99,10 @@ class Report:
                     writer.writeheader()
                     for title in self.titles:
                         for f in title["files"]:
-                            row = dict({"server": self.server}, **{k: v for k, v in title.items() if k != "files"})
-                            row.update(f)
+                            row = dict({"server_group": self.server_group}, **{k: v for k, v in title.items() if k != "files"})
+                            row.update(f, size_gb="%.2f" % (f["size_bytes"] / 1024 ** 3),
+                                       duration_min="%.1f" % (f["duration_ms"] / 60000) if f["duration_ms"] else "",
+                                       bitrate_mbps="%.2f" % (f["bitrate_kbps"] / 1000) if f["bitrate_kbps"] else "")
                             writer.writerow({k: _cell(v) for k, v in row.items()})
             written.append(path)
         return written

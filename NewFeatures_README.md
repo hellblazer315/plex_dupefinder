@@ -6,6 +6,7 @@ This document outlines the additional features added to the Plex Dupefinder Pyth
 - [CSV and JSON Reports](#csv-and-json-reports)
 - [Applying an Edited Report](#applying-an-edited-report)
 - [Several Plex Servers](#several-plex-servers)
+- [Mirrored Servers](#mirrored-servers)
 - [Prevent Plex Optimized Versions](#preventing-plex-optimized-versions)
 - [Handle Unavailable Files](#handling-unavailable-media-files)
 - [Delete .TS Files](#deleting-extra-ts-files)
@@ -35,7 +36,7 @@ Every run is a dry run unless **both** of these are true:
 
 `--csv` and `--json` write a report of every duplicate, in dry runs and real runs alike. Use either or both. Without a path they go to `reports/<time>.csv` and `reports/<time>.json`; or give one, such as `--csv /app/reports/tv.csv`.
 
-There is one CSV row per file. The `action` column is one of:
+There is one CSV row per file, with what helps you decide in the first columns. `size_gb`, `bitrate_mbps` and `duration_min` are there to read and sort by; `size_bytes` is the exact size that `--apply` checks. The `action` column is one of:
 
 | Action | Meaning |
 |---|---|
@@ -84,7 +85,7 @@ Set `IMPORT_KEPT_FILE` to `true` under `SCORING` > `CONFLICTS` to have the copy 
 - Exactly one copy of the title must be marked `keep`.
 - Your choice wins, even if Radarr/Sonarr does not see the kept file as an upgrade. If the title is monitored, it may still replace the file later with one it prefers.
 
-With several servers, each server only gets the rows with its name in the `server` column.
+With several servers, each server or server group only gets the rows with its name in the `server_group` column.
 
 ## Several Plex Servers
 
@@ -104,13 +105,46 @@ To clean up more than one server with one command, list them under `PLEX` > `SER
 
 `AUTH_TOKEN` and `LIBRARIES` can be left out of a server to use the ones above the list. Once the list has servers, only those are used.
 
-- Each server is handled on its own, with its own reports, `activity-<name>.log` and `decisions-<name>.log`.
+- Each server is handled on its own, unless it is [mirrored](#mirrored-servers), with its own reports, `activity-<name>.log` and `decisions-<name>.log`.
 - Automatic dry runs go side by side. Prompts and real deletions go one server at a time.
 - If one server fails, the others still run, and the exit code is not 0.
 - `--server one` runs only that server. Repeat it for more.
 - All servers use the same Radarr/Sonarr settings.
 
-Servers that mirror each other are not matched up: each one makes its own decisions.
+## Mirrored Servers
+
+If servers hold the same files, give them the same `SERVER_GROUP` name. Each title is then decided once, and deleted on all of them. Servers without `SERVER_GROUP` stay independent, and you can have both.
+
+```json
+"SERVERS": [
+  {"NAME": "one", "SERVER_GROUP": "home", "SERVER_URL": "http://one:32400"},
+  {"NAME": "two", "SERVER_GROUP": "home", "SERVER_URL": "http://two:32400"}
+]
+```
+
+- **Every server is scanned in full**, so a duplicate that is only on one of them is found too. There is no main server.
+- **One report.** `server_group` holds the group name, `servers` the servers that have the file, and `file` the path inside the library.
+- **Files are matched by their path inside the library and their size.** The library folders themselves may be in different places.
+- **A server never loses a copy unless the one you keep is on that same server.** Before deleting, the files are checked on every server that would lose one. If one check fails, the title is left alone everywhere.
+- **Each deletion is confirmed on each server.** If one server fails, the others continue, and `reason` names the one that failed. Run the same report with `--apply` again to finish.
+
+A title goes to review when:
+
+| What differs | What you can do |
+|---|---|
+| The copy to keep is not on a server that would lose one | Mark the copy to keep for that server `keep` as well |
+| The servers match the files to different titles | Fix the match in Plex, or decide in the report and use `--apply` |
+| A file has the same path but another size | Make the files the same first. `--apply` refuses these |
+| One server lists the copies as separate titles | Use Split Apart or Merge in Plex. `--apply` refuses these |
+
+Good to know:
+
+- All servers of a group must answer, or the run stops before it deletes anything.
+- `--server one` handles only that server of the group.
+- When a copy is missing from the duplicates of one server, that server's full file list is read once. In a large library this adds a little time.
+- `--apply` does not repeat the `FIND_UNAVAILABLE` and `FIND_EXTRA_TS` cleanup.
+- The tool does not copy files between servers, and does not need to know what does. "Deleted" means that Plex on each server no longer lists the file. Something else could still put a file back later.
+- `FIND_DUPLICATE_FILEPATHS_ONLY` handles each server on its own.
 
 ## Preventing Plex Optimized Versions
 

@@ -11,7 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 from conftest import ROOT
 
-from servers import select_server, server_names
+from servers import Server, server_names
 
 COPY = ('<Media id="%d" duration="2400000" bitrate="%d" width="1920" height="1080" audioChannels="6" audioCodec="eac3" '
         'videoCodec="h264" videoResolution="1080"><Part id="%d" key="/p" duration="2400000" file="%s" size="%d"/></Media>')
@@ -98,7 +98,7 @@ def test_automatic_dry_runs_go_side_by_side(run, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     for name in ("one", "two"):
         found = report(tmp_path, name)
-        assert found["meta"]["server"] == name
+        assert found["meta"]["server_group"] == name
         assert {f["file"][0]: f["action"] for f in found["titles"][0]["files"]} == {
             "/%s/Film/a.mkv" % name: "keep", "/%s/Film/b.mkv" % name: "would_delete"}
         assert (tmp_path / ("decisions-%s.log" % name)).exists() and "[%s] " % name in result.stdout
@@ -141,8 +141,8 @@ def test_bad_names(names):
 def test_server_settings_fall_back_to_the_shared_ones():
     plex = {"SERVER_URL": "", "AUTH_TOKEN": "t", "LIBRARIES": ["A"],
             "SERVERS": [{"NAME": "a", "SERVER_URL": "u", "LIBRARIES": ["B"]}]}
-    select_server(plex, "a")
-    assert (plex["SERVER_URL"], plex["AUTH_TOKEN"], plex["LIBRARIES"]) == ("u", "t", ["B"])
+    server = Server(plex, "a")
+    assert (server.url, server.token, server.libraries) == ("u", "t", ["B"])
 
 
 def test_edited_report_for_two_servers(run, tmp_path):
