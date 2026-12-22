@@ -30,6 +30,19 @@
       "url": "http://localhost:7878",
       "api_key": "abc123"
     },
+    "CONFLICTS": {
+      "ALWAYS_KEEP_TRACKED": false,
+      "UNTRACKED_USES_SCORE": false,
+      "REVIEW_BITRATE_RATIO": 2,
+      "REVIEW_SURROUND_LOSS": true,
+      "RUNTIME_TOLERANCE_SECONDS": 60,
+      "RUNTIME_TOLERANCE_PERCENT": 3,
+      "BITRATE_MARGIN_PERCENT": 25,
+      "SOURCE_RANKS": {"remux": 5, "bluray": 4, "web": 3, "hdtv": 2, "dvd": 1, "sdtv": 1},
+      "UNKNOWN_GROUP_FORMATS": ["No-RlsGroup"],
+      "PLACEHOLDER_GROUPS": ["Sonarr", "Radarr", "MIXED", "Unknown", "NoGrp", "NoGroup"],
+      "RECOVER_BRACKET_GROUPS": true
+    },
     "SONARR": {
       "enabled": false,
       "url": "http://localhost:8989",

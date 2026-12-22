@@ -244,7 +244,8 @@ def get_media_info(item, item_metadata):
         'id': 'Unknown',
         'video_bitrate': 0,
         'audio_codec': 'Unknown',
-        'audio_channels': 0,
+        'audio_channels': 0,       # Total of all audio tracks, used by get_score
+        'main_audio_channels': 0,  # Main track only, used to compare copies
         'video_codec': 'Unknown',
         'video_resolution': 'Unknown',
         'video_width': 0,
@@ -284,6 +285,8 @@ def get_media_info(item, item_metadata):
         info['season_number'] = item_metadata.get('season_number') if item_metadata else None
         info['episode_number'] = item_metadata.get('episode_number') if item_metadata else None
 
+
+    info['main_audio_channels'] = safe_getattr(item, 'audioChannels', default=0)
 
     # Get Audio Channels
     try:
@@ -600,7 +603,8 @@ def build_arr_clients():
     for media_type, kind in (('movie', 'radarr'), ('episode', 'sonarr')):
         settings = cfg['SCORING'][kind.upper()]
         if settings['enabled']:
-            clients[media_type] = ArrClient(kind, settings['url'], settings['api_key'])
+            clients[media_type] = ArrClient(kind, settings['url'], settings['api_key'],
+                                             cfg['SCORING']['CONFLICTS'])
     return clients
 
 
@@ -610,8 +614,8 @@ def decide(parts, clients):
         return keep(min(parts), "lowest Plex ID for the same file path")
     media_type = next(iter(parts.values()))['media_type']
     if media_type in clients:
-        return decide_with_arr(parts, clients[media_type])
-    return decide_by_score(parts)
+        return decide_with_arr(parts, clients[media_type], cfg['SCORING']['CONFLICTS'])
+    return decide_by_score(parts, cfg['SCORING']['CONFLICTS'])
 
 
 def remove_part(media_id, part_info):
