@@ -1,6 +1,6 @@
 """
 Several Plex servers in one config. Independent servers are separate runs of the script, with
-their own reports and logs. Servers with the same MIRROR are handled together in one run.
+their own reports and logs. Servers with the same SERVER_GROUP are handled together in one run.
 """
 import os
 import re
@@ -26,22 +26,22 @@ def server_names(plex_cfg):
 
 def server_runs(plex_cfg, together=True):
     """
-    What one run covers: {run name: [server names]}. A mirror is one run, any other server its own.
+    What one run covers: {run name: [server names]}. A group is one run, any other server its own.
     With together=False every server is on its own.
     """
     names, runs = server_names(plex_cfg), {}
     for name, server in zip(names, plex_cfg["SERVERS"]):
-        mirror = str(server.get("MIRROR") or "") if together else ""
-        if mirror and not NAME.fullmatch(mirror):
-            raise ValueError("MIRROR can only have letters, digits, '.', '_' or '-' (got %r)" % mirror)
-        if mirror.lower() in {n.lower() for n in names}:
-            raise ValueError("%r is both a server and a MIRROR" % mirror)
-        runs.setdefault(mirror or name, []).append(name)
+        group = str(server.get("SERVER_GROUP") or "") if together else ""
+        if group and not NAME.fullmatch(group):
+            raise ValueError("SERVER_GROUP can only have letters, digits, '.', '_' or '-' (got %r)" % group)
+        if group.lower() in {n.lower() for n in names}:
+            raise ValueError("%r is both a server and a SERVER_GROUP" % group)
+        runs.setdefault(group or name, []).append(name)
     if len({r.lower() for r in runs}) != len(runs):
-        raise ValueError("two MIRROR names differ only in upper and lower case")
+        raise ValueError("two SERVER_GROUP names differ only in upper and lower case")
     for run, members in runs.items():
         if run not in names and len(members) == 1:
-            raise ValueError("only one server has MIRROR %r" % run)
+            raise ValueError("only one server has SERVER_GROUP %r" % run)
     return runs
 
 

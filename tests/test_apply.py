@@ -253,7 +253,7 @@ def test_options_that_do_not_combine(pair, edit):
 
 
 def test_plan_servers():
-    rows = [{"server": "a", "mark": "keep"}, {"server": "b", "mark": "delete"}]
+    rows = [{"server_group": "a", "mark": "keep"}, {"server_group": "b", "mark": "delete"}]
     assert plan_servers(rows, ["b", "a", "c"], None) == ["b", "a"]
     assert plan_servers(rows, ["b", "a"], ["a"]) == ["a"]
     assert plan_servers(rows[:1], [], None) == []
@@ -261,4 +261,16 @@ def test_plan_servers():
         with pytest.raises(PlanError):
             plan_servers(rows, configured, None)
     with pytest.raises(PlanError):
-        plan_servers([{"server": "", "mark": "keep"}], ["a", "b"], None)
+        plan_servers([{"server_group": "", "mark": "keep"}], ["a", "b"], None)
+
+
+def test_reports_with_the_old_column_names_still_work(tmp_path):
+    old = {"server": "one", "library": "Lib", "title": "Film", "action": "delete", "file": "/a.mkv", "size_bytes": 5, "plex_key": "k"}
+    with open(tmp_path / "old.csv", "w", encoding="utf-8", newline="") as fp:
+        writer = csv.DictWriter(fp, list(old))
+        writer.writeheader()
+        writer.writerow(old)
+    (tmp_path / "old.json").write_text(json.dumps({"meta": {"server": "one"}, "titles": [
+        {"library": "Lib", "title": "Film", "files": [dict(old, file=["/a.mkv"])]}]}))
+    for name in ("old.csv", "old.json"):
+        assert [r["server_group"] for r in read_plan(str(tmp_path / name))] == ["one"]

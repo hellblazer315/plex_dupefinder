@@ -112,7 +112,7 @@ class Mirror:
         cfg = json.loads((ROOT / "config_sample.json").read_text())
         cfg["RUNTIME"].update(DRY_RUN=False, **runtime)
         cfg["PLEX"].update(LIBRARIES=["Lib"], AUTH_TOKEN="x", SERVERS=[
-            {"NAME": n, "MIRROR": "home", "SERVER_URL": "http://127.0.0.1:%d" % (1 if n in down else p.server.server_port)}
+            {"NAME": n, "SERVER_GROUP": "home", "SERVER_URL": "http://127.0.0.1:%d" % (1 if n in down else p.server.server_port)}
             for n, p in (("one", self.one), ("two", self.two))])
         (self.dir / "config.json").write_text(json.dumps(cfg))
         done = subprocess.run([sys.executable, str(self.dir / "plex_dupefinder.py"), "--csv", str(self.dir / "out.csv"), *args],
@@ -154,7 +154,7 @@ class Mirror:
 def test_one_review_and_deleted_everywhere(mirror):
     both = mirror({"Film": [A, B]}, {"Film": [A, B]})
     assert both.auto().code == 0, both.output
-    assert [(r["server"], r["found_on"], r["file"], r["action"]) for r in both.rows] == [
+    assert [(r["server_group"], r["servers"], r["file"], r["action"]) for r in both.rows] == [
         ("home", "one | two", "F/a.mkv", "keep"), ("home", "one | two", "F/b.mkv", "would_delete")]
     assert both.deleted == ([], [])
     both.auto("--delete")
@@ -176,7 +176,7 @@ def test_duplicate_on_one_server_only(mirror):
         both = mirror(*films)
         both.auto("--delete")
         assert sorted(both.deleted) == [[], ["b.mkv"]]
-        assert {r["file"]: r["found_on"] for r in both.rows}["F/a.mkv"] == "one | two"
+        assert {r["file"]: r["servers"] for r in both.rows}["F/a.mkv"] == "one | two"
 
 
 @pytest.mark.parametrize("two", [[B], [B, C]])
@@ -279,7 +279,7 @@ def test_unavailable_files_are_cleaned_up_per_server(mirror):
     both = mirror({"Film": [A, B]}, {"Film": [A, ("b.mkv", 0)]})
     both.two.disk.discard("/two/Films/F/b.mkv")
     both.auto("--delete", FIND_UNAVAILABLE=True, SKIP_OTHER_DUPES=True)
-    assert both.deleted == ([], ["b.mkv"]) and [r["found_on"] for r in both.rows] == ["two"]
+    assert both.deleted == ([], ["b.mkv"]) and [r["servers"] for r in both.rows] == ["two"]
 
 
 def test_full_listing_is_only_read_when_needed(mirror):
@@ -331,7 +331,7 @@ def test_path_inside_the_library(path, roots, expected):
 
 
 def servers(*pairs):
-    return {"SERVERS": [{"NAME": n, "SERVER_URL": "u", "MIRROR": m} for n, m in pairs]}
+    return {"SERVERS": [{"NAME": n, "SERVER_URL": "u", "SERVER_GROUP": m} for n, m in pairs]}
 
 
 def test_server_runs():

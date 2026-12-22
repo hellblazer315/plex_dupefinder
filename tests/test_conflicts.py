@@ -23,14 +23,14 @@ def tracked_and(world, other, **tracked):
 
 def test_score_and_group_are_reported(pair):
     pair.dry()
-    assert (pair.files[0]["release_group"], pair.files[0]["custom_format_score"]) == ("NTb", 1700)
+    assert (pair.files[0]["release_group"], pair.files[0]["arr_custom_format_score"]) == ("NTb", 1700)
 
 
 def test_old_style_group_is_recovered(world):
     tracked_and(world, {"name": PLAIN}, name="Show S01E01 [WEBDL-1080p, FLUX].mkv")
     assert world.dry() == RESOLVED
     first = world.files[0]
-    assert (first["release_group"], first["group_source"], first["custom_format_score"]) == ("FLUX", "filename", 1700)
+    assert (first["release_group"], first["group_source"], first["arr_custom_format_score"]) == ("FLUX", "filename", 1700)
 
 
 def test_unknown_group_is_not_penalised(world):
@@ -115,7 +115,7 @@ def test_always_keep_tracked(world):
 def test_unknown_group_format_name_is_configurable(world):
     tracked_and(world, {"name": "Show S01E01 [WEBDL-1080p].mkv"})
     world.dry(rules={"UNKNOWN_GROUP_FORMATS": []})
-    assert world.files[1]["custom_format_score"] == -10000
+    assert world.files[1]["arr_custom_format_score"] == -10000
 
 
 def test_old_config_gets_new_settings_once(pair):

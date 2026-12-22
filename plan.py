@@ -33,6 +33,11 @@ def _text(value):
     return value[1:] if value[:1] == "'" and value[1:2] in ("=", "+", "-", "@") else value
 
 
+def _server_group(row):
+    """Older reports call it server."""
+    return row.get("server_group", row.get("server"))
+
+
 def _read_csv(path):
     with open(path, encoding="utf-8-sig", newline="") as fp:
         first = fp.readline()
@@ -44,7 +49,8 @@ def _read_csv(path):
             raise PlanError("missing columns: %s" % ", ".join(missing))
         for row in reader:
             if any(value for value in row.values()):
-                yield "line %d" % reader.line_num, {k: _text(row.get(k)) for k in COLUMNS + ("server",)}
+                yield "line %d" % reader.line_num, dict(
+                    {k: _text(row.get(k)) for k in COLUMNS}, server_group=_text(_server_group(row)))
 
 
 def _read_json(path):
@@ -54,9 +60,9 @@ def _read_json(path):
         for title in data["titles"]:
             for f in title["files"]:
                 yield "%s" % title["title"], {
-                    "server": data["meta"].get("server") or "", "library": title["library"], "title": title["title"],
-                    "action": f["action"], "file": copy_key(f["file"]), "size_bytes": f["size_bytes"],
-                    "plex_key": f["plex_key"]}
+                    "server_group": _server_group(data["meta"]) or "", "library": title["library"],
+                    "title": title["title"], "action": f["action"], "file": copy_key(f["file"]),
+                    "size_bytes": f["size_bytes"], "plex_key": f["plex_key"]}
     except (KeyError, TypeError, AttributeError) as e:
         raise PlanError("not a Plex Dupefinder report (%s)" % e) from e
 
@@ -72,7 +78,7 @@ def read_plan(path):
                 errors.append("%s: unknown action %r" % (where, row["action"]))
                 continue
             row["mark"] = ACTIONS.get(action)
-            row["group"] = (row["server"], row["library"], row["title"], row["plex_key"])
+            row["group"] = (row["server_group"], row["library"], row["title"], row["plex_key"])
             if row["mark"]:
                 try:
                     row["size"] = int(row["size_bytes"])
@@ -97,16 +103,16 @@ def read_plan(path):
 
 def plan_servers(rows, configured, chosen):
     """The servers to run the file on, in config order. [] means the one server of a normal config."""
-    named = {r["server"] for r in rows if r["mark"]}
+    named = {r["server_group"] for r in rows if r["mark"]}
     if not configured:
         if len(named) > 1:
             raise PlanError("it covers several servers, but PLEX > SERVERS in config.json is empty")
         return []
     unknown = sorted(n for n in named if n and n not in configured)
     if unknown:
-        raise PlanError("server or mirror not in config.json: %s. Make a new report if you changed SERVERS" % ", ".join(unknown))
+        raise PlanError("server or server group not in config.json: %s. Make a new report if you changed SERVERS" % ", ".join(unknown))
     if "" in named:
-        raise PlanError("the server column is empty on some rows")
+        raise PlanError("the server_group column is empty on some rows")
     return [n for n in configured if n in named and (not chosen or n in chosen)]
 
 
@@ -117,7 +123,7 @@ class Plan:
         self.wanted = ("delete",) if only_edited else ("delete", "suggested")
         self.rows = {}
         for row in rows:
-            if server is None or row["server"] == server:
+            if server is None or row["server_group"] == server:
                 self.rows.setdefault(row["file"], []).append(row)
 
     def state(self, copy):

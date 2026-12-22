@@ -36,7 +36,7 @@ Every run is a dry run unless **both** of these are true:
 
 `--csv` and `--json` write a report of every duplicate, in dry runs and real runs alike. Use either or both. Without a path they go to `reports/<time>.csv` and `reports/<time>.json`; or give one, such as `--csv /app/reports/tv.csv`.
 
-There is one CSV row per file. `size_gb`, `bitrate_mbps` and `duration_min` are there to read and sort by; `size_bytes` is the exact size that `--apply` checks. The `action` column is one of:
+There is one CSV row per file, with what helps you decide in the first columns. `review_reason` is empty: use it for your own notes. `size_gb`, `bitrate_mbps` and `duration_min` are there to read and sort by; `size_bytes` is the exact size that `--apply` checks. The `action` column is one of:
 
 | Action | Meaning |
 |---|---|
@@ -85,7 +85,7 @@ Set `IMPORT_KEPT_FILE` to `true` under `SCORING` > `CONFLICTS` to have the copy 
 - Exactly one copy of the title must be marked `keep`.
 - Your choice wins, even if Radarr/Sonarr does not see the kept file as an upgrade. If the title is monitored, it may still replace the file later with one it prefers.
 
-With several servers, each server or mirror only gets the rows with its name in the `server` column.
+With several servers, each server or server group only gets the rows with its name in the `server_group` column.
 
 ## Several Plex Servers
 
@@ -113,17 +113,17 @@ To clean up more than one server with one command, list them under `PLEX` > `SER
 
 ## Mirrored Servers
 
-If servers hold the same files, give them the same `MIRROR` name. Each title is then decided once, and deleted on all of them. Servers without `MIRROR` stay independent, and you can have both.
+If servers hold the same files, give them the same `SERVER_GROUP` name. Each title is then decided once, and deleted on all of them. Servers without `SERVER_GROUP` stay independent, and you can have both.
 
 ```json
 "SERVERS": [
-  {"NAME": "one", "MIRROR": "home", "SERVER_URL": "http://one:32400"},
-  {"NAME": "two", "MIRROR": "home", "SERVER_URL": "http://two:32400"}
+  {"NAME": "one", "SERVER_GROUP": "home", "SERVER_URL": "http://one:32400"},
+  {"NAME": "two", "SERVER_GROUP": "home", "SERVER_URL": "http://two:32400"}
 ]
 ```
 
 - **Every server is scanned in full**, so a duplicate that is only on one of them is found too. There is no main server.
-- **One report.** `server` holds the mirror name, `found_on` the servers that have the file, and `file` the path inside the library.
+- **One report.** `server_group` holds the group name, `servers` the servers that have the file, and `file` the path inside the library.
 - **Files are matched by their path inside the library and their size.** The library folders themselves may be in different places.
 - **A server never loses a copy unless the one you keep is on that same server.** Before deleting, the files are checked on every server that would lose one. If one check fails, the title is left alone everywhere.
 - **Each deletion is confirmed on each server.** If one server fails, the others continue, and `reason` names the one that failed. Run the same report with `--apply` again to finish.
@@ -139,8 +139,8 @@ A title goes to review when:
 
 Good to know:
 
-- All servers of a mirror must answer, or the run stops before it deletes anything.
-- `--server one` handles only that server of the mirror.
+- All servers of a group must answer, or the run stops before it deletes anything.
+- `--server one` handles only that server of the group.
 - When a copy is missing from the duplicates of one server, that server's full file list is read once. In a large library this adds a little time.
 - `--apply` does not repeat the `FIND_UNAVAILABLE` and `FIND_EXTRA_TS` cleanup.
 - The tool does not copy files between servers, and does not need to know what does. "Deleted" means that Plex on each server no longer lists the file. Something else could still put a file back later.

@@ -98,7 +98,7 @@ def test_automatic_dry_runs_go_side_by_side(run, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     for name in ("one", "two"):
         found = report(tmp_path, name)
-        assert found["meta"]["server"] == name
+        assert found["meta"]["server_group"] == name
         assert {f["file"][0]: f["action"] for f in found["titles"][0]["files"]} == {
             "/%s/Film/a.mkv" % name: "keep", "/%s/Film/b.mkv" % name: "would_delete"}
         assert (tmp_path / ("decisions-%s.log" % name)).exists() and "[%s] " % name in result.stdout
