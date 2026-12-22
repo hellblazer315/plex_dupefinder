@@ -168,35 +168,20 @@ class ArrClient:
         return (part_info["season_number"], part_info["episode_number"]) in self._episodes[title["id"]]
 
     def why_not_found(self, part_info):
-        """What to tell a person when lookup finds no title."""
-        what = "movie" if self.kind == "radarr" else "show"
+        """The reason to report when lookup finds no title."""
         if self.kind == "sonarr" and None in (part_info["season_number"], part_info["episode_number"]):
-            return "Plex gives no season or episode number for these files, so they cannot be looked up in sonarr"
-        ids = ", ".join("%s %s" % (site.upper(), value) for site, value in sorted((part_info.get("ids") or {}).items()))
-        return ("%s does not have this %s, so it cannot score these copies. Looked for %s, and for a %s in the same folder. "
-                "Add it to %s, or check that Plex matched it to the right %s" % (
-                    self.kind, what, ids or "its ids, but Plex has none", what, self.kind, what))
+            return "no season or episode number in Plex"
+        return "%s not found in %s" % ("movie" if self.kind == "radarr" else "show", self.kind)
 
     def why_unknown_episode(self, part_info, series):
-        """What to tell a person when Sonarr has the show, but not this episode."""
-        season, number = part_info["season_number"], part_info["episode_number"]
-        seasons = {s for s, _ in self._episodes[series["id"]] if s}
-        if season in seasons:
-            has = "season %d has no episode %d" % (season, number)
-        else:
-            has = "there is no season %d%s" % (season, " (the last one is %d)" % max(seasons) if seasons else "")
-        text = "Plex lists these files as %s season %d episode %d, but in sonarr %s, so they cannot be scored or imported" % (
-            series["title"], season, number, has)
+        """The reason to report when Sonarr has the show, but not this episode."""
+        here = part_info["season_number"], part_info["episode_number"]
         parsed, matched, _ = self.parse(os.path.basename(part_info["file"][0]))
-        episodes = parsed.get("episodes") or []
-        if matched.get("id") and episodes and (matched["id"] != series["id"] or (
-                episodes[0]["seasonNumber"], episodes[0]["episodeNumber"]) != (season, number)):
-            return "%s. Going by the file name, sonarr says it is %s season %d episode %d%s. %s" % (
-                text, matched.get("title"), episodes[0]["seasonNumber"], episodes[0]["episodeNumber"],
-                ", which already has another file" if episodes[0].get("hasFile") else ", which has no file yet",
-                "If so, these are probably leftovers: check that the other file plays, then delete these yourself"
-                if episodes[0].get("hasFile") else "If so, move the best copy to the folder of that show")
-        return text + ". Refresh the show in sonarr, or check the match in Plex"
+        for episode in (parsed.get("episodes") or [])[:1] if matched.get("title") else []:
+            there = episode["seasonNumber"], episode["episodeNumber"]
+            if matched["id"] != series["id"] or there != here:
+                return "episode not in sonarr; file name matches %s - %02dx%02d" % (matched["title"], *there)
+        return "episode not in sonarr"
 
     def parse(self, name):
         """What Sonarr/Radarr reads from a file name: (whole answer, series or movie, release info)."""

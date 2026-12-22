@@ -231,25 +231,17 @@ def test_finding_the_show(pair, plex, sonarr, found):
     pair.show_ids, pair.series = plex, sonarr
     assert pair.dry() == (RESOLVED if found else REVIEW)
     if not found:
-        reason = pair.report["titles"][0]["reason"]
-        assert "sonarr does not have this show" in reason
-        assert all(i.split("://")[1] in reason for i in plex)
+        assert pair.report["titles"][0]["reason"] == "show not found in sonarr"
 
 
-def test_episode_that_sonarr_does_not_have(pair):
-    pair.items[0].parentIndex = 14
-    first = "Plex lists these files as Show season 14 episode 1, but in sonarr there is no season 14 (the last one is 1)"
-    pair.parsed_series = {"id": 6, "title": "Show (2023)"}
-    pair.parsed_episodes = [{"seasonNumber": 1, "episodeNumber": 1, "hasFile": True}]
-    assert pair.dry(rules={"IMPORT_KEPT_FILE": True}) == REVIEW
-    reason = pair.report["titles"][0]["reason"]
-    assert first in reason and "Show (2023) season 1 episode 1, which already has another file" in reason and "leftovers" in reason
-    pair.parsed_episodes[0]["hasFile"] = False
-    pair.dry()
-    assert "has no file yet. If so, move the best copy" in pair.report["titles"][0]["reason"]
-    pair.parsed_episodes = []
-    pair.dry()
-    assert "Refresh the show in sonarr" in pair.report["titles"][0]["reason"]
-    pair.items[0].parentIndex, pair.items[0].index = 1, 12
-    pair.dry()
-    assert "season 1 has no episode 12" in pair.report["titles"][0]["reason"]
+@pytest.mark.parametrize("series, episodes, reason", [
+    ({"id": 6, "title": "Show (2023)"}, [(1, 1)], "episode not in sonarr; file name matches Show (2023) - 01x01"),
+    ({"id": 5, "title": "Show"}, [(1, 2)], "episode not in sonarr; file name matches Show - 01x02"),
+    ({"id": 5, "title": "Show"}, [(14, 1)], "episode not in sonarr"),
+    ({"id": 6, "title": "Show (2023)"}, [], "episode not in sonarr"),
+    (None, [], "episode not in sonarr"),
+])
+def test_episode_that_sonarr_does_not_have(pair, series, episodes, reason):
+    pair.items[0].parentIndex, pair.parsed_series = 14, series
+    pair.parsed_episodes = [{"seasonNumber": s, "episodeNumber": e} for s, e in episodes]
+    assert pair.dry(rules={"IMPORT_KEPT_FILE": True}) == REVIEW and pair.report["titles"][0]["reason"] == reason

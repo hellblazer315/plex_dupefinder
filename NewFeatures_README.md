@@ -214,6 +214,16 @@ Nothing is removed, and the title is marked for review, when:
 - runtimes differ by more than 7%, the files cover different episodes, or they may be one file reached by two paths
 - a removed copy has more than twice the bitrate of the kept one, or has surround sound while the kept one is stereo
 
+Some reasons in the report point to something you can fix:
+
+| `reason` | What to do |
+|---|---|
+| `episode not in sonarr; file name matches ...` | The files are probably in the folder of the wrong show. Move them, or delete them if the other show already has the episode |
+| `episode not in sonarr` | Refresh the show in Sonarr, or check the episode number in Plex |
+| `show not found in sonarr`, `movie not found in radarr` | Add it there, or check that Plex matched it to the right title |
+| `sonarr has no file for this title` | Turn on `IMPORT_KEPT_FILE` to import the best copy |
+| `the file sonarr tracks is not among the copies` | Rescan the title in Sonarr and in Plex |
+
 Without Radarr/Sonarr, the highest dupefinder score is kept. The last three checks still apply, and tied scores go to review. Radarr and Sonarr are optional, and off by default.
 
 If either is enabled but does not answer at startup, the run stops, unless it only does cleanup (`SKIP_OTHER_DUPES`) or `FIND_DUPLICATE_FILEPATHS_ONLY`, which do not use it.

@@ -244,15 +244,13 @@ def decide_with_arr(parts, client, rules):
         if not client.knows(first, title):
             return review(unknown)
         if not importable:
-            return review("%s knows this title but has no file for it. Turn on IMPORT_KEPT_FILE to import the best copy, "
-                          "or UNTRACKED_USES_SCORE to go by the dupefinder score alone" % client.kind)
+            return review("%s has no file for this title" % client.kind)
         best, reason = best_copy(parts, None, rules)
         if not best:
             return review(reason)
         return keep_unless_loss(best, "%s has no file yet; %s" % (client.kind, reason + runtime_note(parts, rules)), parts, rules)
     if len(tracked) != 1:
-        return review("%s tracks a file that is not among these copies in Plex: %s" % (
-                          client.kind, os.path.basename(tracked_file["relativePath"])) if not tracked
+        return review("the file %s tracks is not among the copies" % client.kind if not tracked
                       else "more than one copy matches the file %s tracks" % client.kind)
     tracked_id = tracked[0]
     if tracked_file.get("size") != parts[tracked_id]["file_size"]:

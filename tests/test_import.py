@@ -251,7 +251,7 @@ def test_title_without_a_file_gets_the_best_copy(no_file):
 
 
 def test_title_without_a_file_is_a_review_when_imports_are_off(no_file):
-    assert no_file.live() == [] and "Turn on IMPORT_KEPT_FILE" in no_file.output
+    assert no_file.live() == [] and "sonarr has no file for this title" in no_file.output
 
 
 def test_title_without_a_file_does_not_take_over_another_episode(no_file):
