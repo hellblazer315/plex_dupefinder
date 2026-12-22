@@ -16,6 +16,7 @@ from pytz import timezone
 from config import cfg
 from arr import ArrClient, ArrError
 from conflicts import decide_by_score, decide_with_arr, keep
+from report import Report
 
 # === Ensure URL Compatibility ===
 try:
@@ -614,11 +615,20 @@ def decide(parts, clients):
 
 
 def remove_part(media_id, part_info):
-    """Delete (or simulate deleting) one copy and log the decision."""
+    """Delete (or simulate deleting) one copy and log the decision. Returns the action taken."""
     action = delete_item(part_info['show_key'], media_id, part_info['file_size'],
                          part_info['file_short'], part_info['file'])
     if action != 'delete_failed':
         write_decision(removed=part_info)
+    return action
+
+
+def report_path(value, extension):
+    """Turn a --csv/--json value into a path. The bare option uses reports/<time>.<extension>."""
+    if value is None or value:
+        return value
+    folder = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'reports')
+    return os.path.join(folder, datetime.now(tz).strftime('%Y%m%d-%H%M%S') + '.' + extension)
 
 
 def choose_copy(title, parts, clients):
@@ -689,6 +699,8 @@ if __name__ == "__main__":
     parser.add_argument('--skip-other-dupes', action='store_true', help='Skip interactive or automatic deletion logic for other dupes. Temporarily sets SKIP_OTHER_DUPES')
     parser.add_argument('--delete', action='store_true', help='Really delete files. Also needs DRY_RUN set to false in config.json. Without this option every run is a dry run.')
     parser.add_argument('--auto', action='store_true', help='Decide without prompting. Temporarily sets AUTO_DELETE; does not allow deletions by itself.')
+    parser.add_argument('--csv', nargs='?', const='', metavar='PATH', help='Write a CSV report, by default to reports/<time>.csv.')
+    parser.add_argument('--json', nargs='?', const='', metavar='PATH', help='Write a JSON report, by default to reports/<time>.json.')
     # Parse the arguments
     args = parser.parse_args()
     # Override config values if arguments passed
@@ -711,6 +723,9 @@ if __name__ == "__main__":
     except ArrError as e:
         print("Stopping: %s. Check its url and api_key in config.json." % e)
         sys.exit(2)
+
+    report = Report(cfg['RUNTIME']['DRY_RUN'], cfg['PLEX']['LIBRARIES'],
+                    report_path(args.csv, 'csv'), report_path(args.json, 'json'))
 
     process_later = {} # Queue of media items to decide on after scanning, by Plex key
 
@@ -785,7 +800,7 @@ if __name__ == "__main__":
 
             # If more than one file remains, add it to the queue for later processing
             if len(parts) > 1:
-                process_later[item.key] = (title, parts)
+                process_later[item.key] = (section, title, parts)
             else:
                 # If only one file remains, skip it
                 log.info("No duplicates after ignoring optimized versions for : %r", item.title, extra=log_tz)
@@ -805,11 +820,10 @@ if __name__ == "__main__":
     ############################################################
 
     completed = False
-    needs_review = 0
     try:
-        for item, parts in process_later.values():
+        for section, item, parts in process_later.values():
             # Copies removed by the two cleanup steps must not be considered again below
-            removed = set()
+            removed = {}
 
             # Remove all unavailable media that are not in SKIP_LIST
             if cfg['RUNTIME']['FIND_UNAVAILABLE']:
@@ -819,8 +833,7 @@ if __name__ == "__main__":
                     if not removed:
                         write_decision(title=item)
                     print("Removing unavailable media : %r - %r" % (media_id, part_info['file_short']))
-                    removed.add(media_id)
-                    remove_part(media_id, part_info)
+                    removed[media_id] = remove_part(media_id, part_info)
 
             # Remove .ts files, but only if a copy of another type remains
             if cfg['RUNTIME']['FIND_EXTRA_TS']:
@@ -833,10 +846,11 @@ if __name__ == "__main__":
                         if not removed:
                             write_decision(title=item)
                         print("Removing extra TS media : %r - %r" % (media_id, part_info['file_short']))
-                        removed.add(media_id)
-                        remove_part(media_id, part_info)
+                        removed[media_id] = remove_part(media_id, part_info)
 
             if removed:
+                cleaned = {i: parts[i] for i in removed}
+                report.add(section, item, cleaned, 'cleanup', "unavailable or extra .ts file", removed)
                 parts = {i: p for i, p in parts.items() if i not in removed}
 
             if cfg['RUNTIME']['SKIP_OTHER_DUPES'] or len(parts) < 2:
@@ -854,26 +868,34 @@ if __name__ == "__main__":
                 if not decision['keep']:
                     print("🔎 Needs review, nothing removed: %s" % decision['reason'])
                     log.info("Needs review: %r - %s", item, decision['reason'], extra=log_tz)
-                    needs_review += 1
+                    report.add(section, item, parts, 'review', decision['reason'], {}, decision['recommended'])
                     continue
             else:
                 chosen = choose_copy(item, parts, arr_clients)
                 if not chosen:
                     print("Skipping deletion(s) for %r" % item)
+                    report.add(section, item, parts, 'skipped', "skipped by user", {})
                     continue
                 decision = keep(chosen, "chosen by user")
 
             keep_id = decision['keep']
             print("✅ Keeping %s 🆔%d (%s)" % (parts[keep_id]['file_short'], keep_id, decision['reason']))
             write_decision(title=item, keeping=parts[keep_id])
-            for media_id, part_info in parts.items():
-                if media_id == keep_id:
-                    continue
-                if cfg['RUNTIME']['AUTO_DELETE'] and is_skip_list(part_info['file']):
-                    print("☑️ Not removing, in SKIP_LIST: %s 🆔%d" % (part_info['file_short'], media_id))
-                    continue
-                print("❌ Removing %s 🆔%d" % (part_info['file_short'], media_id))
-                remove_part(media_id, part_info)
+            actions = {keep_id: 'keep'}
+            try:
+                for media_id, part_info in parts.items():
+                    if media_id == keep_id:
+                        continue
+                    if cfg['RUNTIME']['AUTO_DELETE'] and is_skip_list(part_info['file']):
+                        print("☑️ Not removing, in SKIP_LIST: %s 🆔%d" % (part_info['file_short'], media_id))
+                        actions[media_id] = 'skipped'
+                        continue
+                    print("❌ Removing %s 🆔%d" % (part_info['file_short'], media_id))
+                    actions[media_id] = remove_part(media_id, part_info)
+            finally:
+                # Copies not reached because of an interrupt are reported as skipped
+                actions = {i: actions.get(i, 'skipped') for i in parts}
+                report.add(section, item, parts, 'resolved', decision['reason'], actions, keep_id)
         completed = True
     except KeyboardInterrupt:
         print("\n⛔️ Process interrupted by user.")
@@ -884,7 +906,9 @@ if __name__ == "__main__":
         would = "Would delete" if cfg['RUNTIME']['DRY_RUN'] else "Deleted"
         summary = "%s: %d files, %.2f GB. Needs review: %d titles." % (
             would, total_deleted_files, total_deleted_size / (1024 ** 3),
-            needs_review)
+            sum(t['outcome'] == 'review' for t in report.titles))
         print("\n" + summary)
         log.info(summary, extra=log_tz)
+        for path in report.write(completed):
+            print("Report: %s" % path)
     sys.exit(0 if completed else 1)

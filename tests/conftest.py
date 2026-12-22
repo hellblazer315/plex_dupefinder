@@ -89,6 +89,11 @@ class World:
         self.run("--delete", **kwargs)
         return self.deleted
 
+    def dry(self, *args, **kwargs):
+        """A dry run. Returns {media id: action}."""
+        self.run("--dry-run", *args, **kwargs)
+        return self.actions
+
     def run(self, *args, arr=True, runtime=None, **config):
         cfg = json.loads((ROOT / "config_sample.json").read_text())
         cfg["RUNTIME"].update({"AUTO_DELETE": True, "DRY_RUN": False}, **(runtime or {}))
@@ -110,6 +115,9 @@ class World:
                 raise EOFError
 
         script = str(self.dir / "plex_dupefinder.py")
+        report = self.dir / "out.json"
+        report.unlink(missing_ok=True)
+        args = ("--json", str(report)) + args
         output = io.StringIO()
         with mock.patch("plexapi.server.PlexServer", self.plex), \
                 mock.patch("requests.get", self.get), mock.patch("requests.delete", self.delete), \
@@ -118,6 +126,15 @@ class World:
                 contextlib.redirect_stdout(output), pytest.raises(SystemExit) as stop:
             runpy.run_path(script, run_name="__main__")
         self.code, self.output = stop.value.code, output.getvalue()
+        self.report = json.loads(report.read_text()) if report.exists() else None
+
+    @property
+    def files(self):
+        return [f for t in self.report["titles"] for f in t["files"]]
+
+    @property
+    def actions(self):
+        return {f["plex_media_id"]: f["action"] for f in self.files}
 
 
 @pytest.fixture

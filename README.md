@@ -353,10 +353,10 @@ You will need to make sure that **Allow media deletion** is enabled in Plex.
 
 # Usage
 
-Runs are dry runs by default. To see what would be removed:
+Runs are dry runs by default. To see what would be removed and save a report:
 
 ```
-plex_dupefinder --auto
+plex_dupefinder --auto --csv --json
 ```
 
 To really delete, set `DRY_RUN` to `false` in `config.json` and add `--delete`. See [NewFeatures_README.md](NewFeatures_README.md) for details.
