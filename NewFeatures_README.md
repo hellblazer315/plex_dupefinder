@@ -25,6 +25,12 @@ Every run is a dry run unless **both** of these are true:
 
 `--dry-run` always wins over `--delete`. `--auto` decides without prompting, but does not allow deletions by itself.
 
+### What a real run checks
+
+- **Before:** Plex looks at the files again. Nothing is removed unless the copy to keep is still there, with the same path and size.
+- **After:** Plex is asked again, for up to 20 seconds. A file only counts as deleted once Plex no longer lists it. If Plex refuses or still lists it, the report says `delete_failed`.
+- If a file to remove is already missing from disk, its leftover entry in Plex is removed.
+
 ## CSV and JSON Reports
 
 `--csv` and `--json` write a report of every duplicate, in dry runs and real runs alike. Use either or both. Without a path they go to `reports/<time>.csv` and `reports/<time>.json`; or give one, such as `--csv /app/reports/tv.csv`.
@@ -35,7 +41,7 @@ There is one CSV row per file. The `action` column is one of:
 |---|---|
 | `keep` | The copy to keep |
 | `would_delete` | Dry run: would have been deleted |
-| `deleted` / `delete_failed` | Real run: the result |
+| `deleted` / `delete_failed` | Real run: the result. `deleted` means Plex was asked again and no longer lists the file |
 | `review` | Not clear-cut, nothing removed. See `reason` |
 | `skipped` | Left alone: your choice, `SKIP_LIST`, or an interrupted run |
 
@@ -58,7 +64,7 @@ Let the tool write a report, change what you disagree with, and give it back:
 
 Nothing is scored again. Before deleting, each file is checked in Plex once more, and the title is left alone and reported when:
 
-- a path or size no longer matches the report, or a file is missing
+- a path or size no longer matches the report, or the kept file is missing
 - no copy marked `keep` is left
 - Plex listed the copies as different titles when the report was made
 - a deleted file has the same name and size as a kept one, as it may be the same file

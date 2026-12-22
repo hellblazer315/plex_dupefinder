@@ -11,6 +11,7 @@ from types import SimpleNamespace as NS
 from unittest import mock
 
 import pytest
+from plexapi.exceptions import NotFound
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -67,6 +68,9 @@ class World:
         self.episode_files = {}  # episode number -> file id, when not the tracked one
         self.obeys = True  # whether an import really switches the tracked file
         self.keep_lock = False
+        self.gone = set()  # media ids Plex no longer lists in this run
+        self.delete_answer = lambda media_id: 200  # an HTTP status, or an exception to raise
+        self.really_deletes = True
 
     def track(self, copy):
         """Make this the file Sonarr/Radarr knows."""
@@ -121,14 +125,28 @@ class World:
     def delete(self, url, headers=None, timeout=None):
         self.calls.append(("DELETE", int(url.rsplit("/", 1)[1])))
         self.deleted.append(int(url.rsplit("/", 1)[1]))
-        return Response(None)
+        if self.really_deletes:
+            self.gone.add(self.deleted[-1])
+        answer = self.delete_answer(self.deleted[-1])
+        if isinstance(answer, Exception):
+            raise answer
+        return Response(None, answer)
+
+    def fetch(self, key):
+        """What Plex answers for one item: a series by its number, a title by its key."""
+        if isinstance(key, int):
+            return NS(guids=[NS(id="tvdb://123")])
+        left = [c for i in self.items if i.key == key for c in i.media if c.id not in self.gone]
+        if not left:
+            raise NotFound(key)
+        return NS(media=left)
 
     def plex(self, *args, **kwargs):
         if self.plex_error:
             raise self.plex_error
         kind = "show" if any(i.type == "episode" for i in self.items) else "movie"
         section = NS(type=kind, search=lambda **_: list(self.items))
-        return NS(library=NS(section=lambda _: section), fetchItem=lambda _: NS(guids=[NS(id="tvdb://123")]))
+        return NS(library=NS(section=lambda _: section), fetchItem=self.fetch)
 
     def live(self, **kwargs):
         """A real run. Returns the ids of the deleted copies."""
@@ -142,6 +160,7 @@ class World:
         return self.actions
 
     def run(self, *args, arr=True, runtime=None, rules=None, **config):
+        self.gone = set()
         cfg = json.loads((ROOT / "config_sample.json").read_text())
         cfg["RUNTIME"].update({"AUTO_DELETE": True, "DRY_RUN": False}, **(runtime or {}))
         cfg["PLEX"].update(LIBRARIES=["Lib"], SERVER_URL="http://plex", AUTH_TOKEN="SECRET")

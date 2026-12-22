@@ -91,6 +91,10 @@ def missing(world):
     world.items[0].media[0].parts[0].exists = False
 
 
+def unreadable(world):
+    world.items[0].media[1].parts[0].accessible = False
+
+
 def replaced(world):
     """The kept copy disappears between the scan and the deletion."""
     item = world.items[0]
@@ -112,6 +116,7 @@ def unreachable(world):
     (unchanged, {"a1": "review"}, "no copy is marked keep"),
     (bigger(0), {}, "marked keep has changed"),
     (bigger(1), {}, "marked delete has changed"),
+    (unreadable, {}, "cannot be read"),
     (missing, {}, "missing"),
     (replaced, {}, "changed during this run"),
     (unreachable, {}, "could not check"),
