@@ -1,0 +1,27 @@
+services:
+  plex_dupefinder:
+    build: .
+    image: plex_dupefinder
+    container_name: plex_dupefinder
+    init: true
+    restart: unless-stopped
+    env_file: docker.env
+    # Must be able to write to this folder (config, logs and reports)
+    user: "${DUPEFINDER_USER:-1000:1000}"
+    # Only this folder is mounted. Media is never mounted: deletions go through Plex.
+    volumes:
+      - .:/app
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - media
+
+networks:
+  media:
+    name: ${DUPEFINDER_NETWORK:-media}
+    external: true

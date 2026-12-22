@@ -6,6 +6,7 @@ import os
 import runpy
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest import mock
@@ -59,6 +60,7 @@ class World:
         self.items, self.tracked, self.deleted, self.answers = [], None, [], []
         self.fail = {}  # Sonarr/Radarr path -> HTTP status
         self.plex_error = None
+        self.lock_dir = None
 
     def track(self, copy):
         """Make this the file Sonarr/Radarr knows."""
@@ -140,6 +142,7 @@ class World:
         with mock.patch("plexapi.server.PlexServer", self.plex), \
                 mock.patch("requests.get", self.get), mock.patch("requests.delete", self.delete), \
                 mock.patch("builtins.input", answer), mock.patch("time.sleep"), \
+                mock.patch.object(tempfile, "tempdir", self.lock_dir or tempfile.mkdtemp(dir=self.dir)), \
                 mock.patch.object(sys, "argv", [script, *args]), \
                 contextlib.redirect_stdout(output), pytest.raises(SystemExit) as stop:
             runpy.run_path(script, run_name="__main__")

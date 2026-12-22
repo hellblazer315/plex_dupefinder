@@ -7,10 +7,16 @@ import os
 import sys
 import time
 import argparse
+import tempfile
 from fnmatch import fnmatch
 from tabulate import tabulate
 from datetime import datetime
 from pytz import timezone
+
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
 
 # === Import Project Config ===
 from config import cfg
@@ -716,6 +722,16 @@ if __name__ == "__main__":
         cfg['RUNTIME']['AUTO_DELETE'] = True
     if args.skip_other_dupes:
         cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
+
+    # Manual and scheduled runs must not overlap. The lock is released when the script exits.
+    # Windows has no fcntl, so runs are not guarded there.
+    run_lock = open(os.path.join(tempfile.gettempdir(), 'plex_dupefinder.lock'), 'w')
+    try:
+        if fcntl:
+            fcntl.flock(run_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("Stopping: another run is still active.")
+        sys.exit(3)
 
     print("DRY RUN: nothing will be deleted" if cfg['RUNTIME']['DRY_RUN'] else "LIVE RUN: files will be deleted")
 

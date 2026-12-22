@@ -23,6 +23,9 @@ __pycache__/
 # reports
 reports/
 
+# Docker Compose settings
+.env
+
 # databases
 *.db
 

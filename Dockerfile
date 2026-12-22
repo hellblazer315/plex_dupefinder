@@ -28,11 +28,11 @@ COPY requirements.txt /requirements.txt
 # Install Python dependencies from requirements.txt
 RUN pip install --no-cache-dir -r /requirements.txt
 
-# Create a symbolic link from /app/plex_dupefinder.py to /plex_dupefinder
-RUN ln -s /app/plex_dupefinder.py /plex_dupefinder
+# Make the tool available as a command: docker exec -it plex_dupefinder plex_dupefinder
+RUN ln -s /app/plex_dupefinder.py /usr/local/bin/plex_dupefinder
 
 # Define a volume for the Python application
 VOLUME /app
 
-# Define default command
-ENTRYPOINT ["/plex_dupefinder"]
+# Stay up. Nothing runs on start: use docker exec, or set SCHEDULE for report-only runs.
+CMD ["python", "/app/scheduler.py"]
