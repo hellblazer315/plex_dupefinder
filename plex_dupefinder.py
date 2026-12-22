@@ -32,6 +32,7 @@ except ImportError:
     from urllib.parse import urljoin  # Python 3
 
 # === Import External Libraries ===
+from plexapi.exceptions import NotFound
 from plexapi.server import PlexServer
 import requests
 
@@ -439,9 +440,44 @@ def get_media_info(item, item_metadata):
 handled_files = {}
 
 
+def is_listed(show_key, media_id):
+    """Whether Plex still has this copy. None when it does not answer."""
+    try:
+        return any(media.id == media_id for media in plex.fetchItem(show_key).media)
+    except NotFound:
+        return False  # the whole title is gone
+    except Exception:
+        log.exception("Could not check whether %s still has media %r", show_key, media_id, extra=log_tz)
+        return None
+
+
+def delete_and_confirm(show_key, media_id):
+    """
+    Delete one copy and wait until Plex no longer lists it.
+    Only that counts, not the answer to the request. Returns None, or what is wrong.
+    """
+    delete_url = urljoin(cfg['PLEX']['SERVER_URL'], '%s/media/%d' % (show_key, media_id))
+    log.debug("Sending DELETE request to %r" % delete_url, extra=log_tz)
+    error = None
+    refused = False
+    try:
+        response = requests.delete(delete_url, headers={'X-Plex-Token': cfg['PLEX']['AUTH_TOKEN']}, timeout=60)
+        if response.status_code != 200:
+            error, refused = "Plex answered HTTP %d" % response.status_code, True
+    except requests.RequestException:
+        log.exception("DELETE request failed", extra=log_tz)
+        error = "Plex did not answer"  # it may still be working on it
+    for _ in range(1 if refused else 10):
+        time.sleep(2)
+        listed = is_listed(show_key, media_id)
+        if listed is False:
+            return None
+    return error or ("Plex still lists it" if listed else "Plex did not confirm it")
+
+
 def delete_item(show_key, media_id, file_size, file_path, full_path):
     """
-    Send a DELETE request to the Plex API to remove a media item by ID.
+    Remove a media item by ID and confirm that it is gone.
     Honors DRY_RUN config for previewing deletions.
     Updates global counters for reporting.
     Returns 'would_delete', 'deleted' or 'delete_failed'.
@@ -449,10 +485,6 @@ def delete_item(show_key, media_id, file_size, file_path, full_path):
 
     # Use local helper to convert bytes into a human-readable string
     file_size_str = bytes_to_string(file_size)
-
-    # Construct the URL used to send the DELETE request
-    delete_url = urljoin(cfg['PLEX']['SERVER_URL'], '%s/media/%d' % (show_key, media_id))
-    log.debug("Sending DELETE request to %r" % delete_url, extra=log_tz)
 
     # Define success log message formatting
     def log_deletion_result(prefix, emoji):
@@ -469,9 +501,10 @@ def delete_item(show_key, media_id, file_size, file_path, full_path):
     file_key = tuple(full_path)
     if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
         file_key += (show_key, media_id)  # here every entry shares one path
-    if file_key in handled_files:
+    earlier = handled_files.get(file_key)
+    if earlier and (earlier != 'deleted' or is_listed(show_key, media_id) is False):
         print(f"\t\tAlready handled in this run: {file_path!r}")
-        return handled_files[file_key]
+        return earlier
 
     if cfg['RUNTIME']['DRY_RUN']:
         # Simulate deletion without sending API request
@@ -480,19 +513,14 @@ def delete_item(show_key, media_id, file_size, file_path, full_path):
         status = 'would_delete'
     else:
         # Perform actual deletion
-        try:
-            response = requests.delete(delete_url, headers={'X-Plex-Token': cfg['PLEX']['AUTH_TOKEN']}, timeout=60)
-            deleted = response.status_code == 200
-        except requests.RequestException:
-            log.exception("DELETE request failed", extra=log_tz)
-            deleted = False
-        if deleted:
-            track_deletion(file_size)
-            log_deletion_result("Successfully deleted", "✨")
+        error = delete_and_confirm(show_key, media_id)
+        if error:
+            log_deletion_result("Deletion failed (%s)" % error, "⚠️")
         else:
-            log_deletion_result("Deletion failed", "⚠️")
-        status = 'deleted' if deleted else 'delete_failed'
-        time.sleep(2)
+            if not earlier:  # otherwise only the entry of another episode was left
+                track_deletion(file_size)
+            log_deletion_result("Successfully deleted", "✨")
+        status = 'delete_failed' if error else 'deleted'
 
     handled_files[file_key] = status
     return status
@@ -780,20 +808,28 @@ def choose_copy(title, parts, clients):
     return None
 
 
-def check_copies(item, parts, needed):
-    """Ask Plex to look at the files of a title again. Returns what is wrong, or None."""
+def check_copies(item, parts, kept, removed):
+    """
+    Ask Plex to look at the files of a title again. Returns what is wrong, or None.
+    A file to remove may be missing already: then its entry in Plex still has to go.
+    """
     try:
         item.reload(timeout=90)
     except Exception:
         log.exception("Could not check %r again", item.title, extra=log_tz)
         return "Plex could not check the files"
     now = {media.id: media for media in item.media}
-    for media_id in needed:
+    for media_id in list(kept) + list(removed):
         media = now.get(media_id)
+        if not media and media_id not in kept and handled_files.get(tuple(parts[media_id]['file'])) == 'deleted':
+            continue  # this run deleted it under another episode
         if not media or [p.file for p in media.parts] != parts[media_id]['file'] \
                 or sum(p.size or 0 for p in media.parts) != parts[media_id]['file_size']:
             return "the copies changed during this run"
-        if any(getattr(p, 'exists', None) is False or getattr(p, 'accessible', None) is False for p in media.parts):
+        missing = all(getattr(p, 'exists', None) is False for p in media.parts)
+        if missing and media_id not in kept:
+            print("ℹ️ Already gone from disk, still listed in Plex: %s" % parts[media_id]['file_short'])
+        elif any(getattr(p, 'exists', None) is False or getattr(p, 'accessible', None) is False for p in media.parts):
             return "a file is missing or cannot be read"
     return None
 
@@ -852,7 +888,7 @@ def apply_titles(plan, queue, plex_items, clients, report, rescans):
         if key not in verified:
             check = checks[key]
             verified[key] = check['problem'] or (
-                check_copies(plex_items[key], titles[key], check['keep'] + check['delete'])
+                check_copies(plex_items[key], titles[key], check['keep'], check['delete'])
                 if check['keep'] else "no copy is marked keep")
         return verified[key]
 
@@ -1037,7 +1073,7 @@ if __name__ == "__main__":
     try:
         if args.apply:
             apply_plan(Plan(plan_rows, server_name, args.only_edited), process_later, plex_items, arr_clients, report)
-        for section, item, parts in [] if args.apply else process_later.values():
+        for key, (section, item, parts) in [] if args.apply else process_later.items():
             # Copies removed by the two cleanup steps must not be considered again below
             removed = {}
 
@@ -1095,6 +1131,14 @@ if __name__ == "__main__":
                 decision = keep(chosen, "chosen by user")
 
             keep_id = decision['keep']
+            if not cfg['RUNTIME']['DRY_RUN']:
+                # Never remove anything unless the copy to keep is really there
+                problem = check_copies(plex_items[key], parts, [keep_id], [i for i in parts if i != keep_id])
+                if problem:
+                    print("🔎 Needs review, nothing removed: %s" % problem)
+                    log.info("Needs review: %r - %s", item, problem, extra=log_tz)
+                    report.add(section, item, parts, 'review', problem, {}, keep_id)
+                    continue
             print("✅ Keeping %s 🆔%d (%s)" % (parts[keep_id]['file_short'], keep_id, decision['reason']))
             write_decision(title=item, keeping=parts[keep_id])
             actions = {keep_id: 'keep'}

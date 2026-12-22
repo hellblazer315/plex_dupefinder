@@ -37,8 +37,10 @@ def fake_plex(root, together=None):
                 if together and path.endswith("all"):
                     together.wait(timeout=20)
                 head += ' totalSize="1"'
-                body = '<Video ratingKey="9" key="/library/metadata/9" type="movie" title="Film">%s%s</Video>' % (
-                    COPY % (1, 5000, 10, root + "/Film/a.mkv", 2000), COPY % (2, 4000, 20, root + "/Film/b.mkv", 1000))
+                copies = {1: COPY % (1, 5000, 10, root + "/Film/a.mkv", 2000), 2: COPY % (2, 4000, 20, root + "/Film/b.mkv", 1000)}
+                gone = {int(p.rsplit("/", 1)[1]) for _, p in server.deleted}
+                body = '<Video ratingKey="9" key="/library/metadata/9" type="movie" title="Film">%s</Video>' % (
+                    "".join(c for i, c in copies.items() if i not in gone))
             data = ('<?xml version="1.0"?><MediaContainer %s>%s</MediaContainer>' % (head, body)).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
