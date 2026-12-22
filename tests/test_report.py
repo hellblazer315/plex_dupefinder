@@ -1,0 +1,41 @@
+import csv
+import json
+
+from conftest import GB
+
+
+def test_dry_run_writes_csv_and_json(pair):
+    path = pair.dir / "sub" / "out.csv"
+    assert pair.dry("--csv", str(path)) == {1: "keep", 2: "would_delete"}
+    with open(path, encoding="utf-8-sig", newline="") as fp:
+        assert [r["action"] for r in csv.DictReader(fp)] == ["keep", "would_delete"]
+    meta = pair.report["meta"]
+    assert meta["completed"] is True and meta["dry_run"] is True
+    assert meta["totals"]["would_delete"] == {"files": 1, "size_bytes": 2 * GB}
+    assert "SECRET" not in json.dumps(pair.report)
+
+
+def test_real_run_reports_what_happened(pair):
+    pair.live()
+    assert pair.actions == {1: "keep", 2: "deleted"} and pair.report["meta"]["dry_run"] is False
+
+
+def test_errors_are_reported_as_review(pair):
+    pair.fail = {"episodefile": 500}
+    assert pair.dry() == {1: "review", 2: "review"}
+
+
+def test_report_is_written_when_the_run_stops_early(pair):
+    pair.dry(runtime={"AUTO_DELETE": False})
+    assert pair.report["meta"]["completed"] is False
+
+
+def test_default_report_paths(pair):
+    pair.run("--csv", "--json")
+    assert sorted(p.suffix for p in (pair.dir / "reports").iterdir()) == [".csv", ".json"]
+
+
+def test_csv_does_not_hold_formulas(pair):
+    pair.items[0].grandparentTitle = "=HYPERLINK(1)"
+    pair.dry("--csv", str(pair.dir / "out.csv"))
+    assert "'=HYPERLINK(1)" in (pair.dir / "out.csv").read_text(encoding="utf-8-sig")

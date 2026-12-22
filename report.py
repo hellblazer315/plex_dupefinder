@@ -1,0 +1,83 @@
+"""CSV and JSON reports: one entry per title, one row per file."""
+import csv
+import json
+import os
+from datetime import datetime, timezone
+
+FIELDS = ["library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
+          "file", "size_bytes", "resolution", "width", "height", "video_codec", "bitrate_kbps",
+          "audio_codec", "audio_channels", "duration_ms", "arr_tracked", "dupefinder_score", "plex_media_id", "plex_key"]
+
+
+def _cell(value):
+    if isinstance(value, list):
+        value = " | ".join(map(str, value))
+    # Stop spreadsheets from running a file name or title as a formula.
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@"):
+        value = "'" + value
+    return value
+
+
+class Report:
+    def __init__(self, dry_run, libraries, csv_path=None, json_path=None):
+        self.paths = {"csv": csv_path, "json": json_path}
+        self.meta = {"started": self._now(), "dry_run": dry_run, "libraries": list(libraries)}
+        self.titles = []
+
+    @staticmethod
+    def _now():
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def add(self, library, title, parts, outcome, reason, actions, recommended=None):
+        """actions: {media_id: keep | would_delete | deleted | delete_failed | review | skipped}"""
+        files = []
+        for media_id, info in parts.items():
+            files.append({
+                "action": actions.get(media_id, outcome),
+                "recommended_keep": media_id == recommended,
+                "file": info["file"],
+                "size_bytes": info["file_size"],
+                "resolution": info["video_resolution"],
+                "width": info["video_width"],
+                "height": info["video_height"],
+                "video_codec": info["video_codec"],
+                "bitrate_kbps": info["video_bitrate"],
+                "audio_codec": info["audio_codec"],
+                "audio_channels": info["audio_channels"],
+                "duration_ms": info["video_duration"],
+                "arr_tracked": info.get("arr_tracked"),
+                "dupefinder_score": info.get("score"),
+                "plex_media_id": media_id,
+                "plex_key": info["show_key"],
+            })
+        self.titles.append({"library": library, "title": title,
+                            "media_type": next(iter(parts.values()))["media_type"],
+                            "outcome": outcome, "reason": reason, "files": files})
+
+    def write(self, completed):
+        """Write the requested files and return their paths."""
+        totals = {}
+        for title in self.titles:
+            for f in title["files"]:
+                total = totals.setdefault(f["action"], {"files": 0, "size_bytes": 0})
+                total["files"] += 1
+                total["size_bytes"] += f["size_bytes"]
+        meta = dict(self.meta, finished=self._now(), completed=completed, titles=len(self.titles), totals=totals)
+        written = []
+        for kind, path in self.paths.items():
+            if not path:
+                continue
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            if kind == "json":
+                with open(path, "w", encoding="utf-8") as fp:
+                    json.dump({"meta": meta, "titles": self.titles}, fp, indent=2, ensure_ascii=False)
+            else:
+                with open(path, "w", encoding="utf-8-sig", newline="") as fp:
+                    writer = csv.DictWriter(fp, FIELDS)
+                    writer.writeheader()
+                    for title in self.titles:
+                        for f in title["files"]:
+                            row = dict({k: v for k, v in title.items() if k != "files"}, **f)
+                            writer.writerow({k: _cell(v) for k, v in row.items()})
+            written.append(path)
+        return written

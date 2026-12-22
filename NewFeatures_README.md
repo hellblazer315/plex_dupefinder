@@ -3,6 +3,7 @@
 This document outlines the additional features added to the Plex Dupefinder Python application.
 
 - [Dry Run Option](#dry-run-option)
+- [CSV and JSON Reports](#csv-and-json-reports)
 - [Prevent Plex Optimized Versions](#preventing-plex-optimized-versions)
 - [Handle Unavailable Files](#handling-unavailable-media-files)
 - [Delete .TS Files](#deleting-extra-ts-files)
@@ -21,6 +22,20 @@ Every run is a dry run unless **both** of these are true:
 - `--delete` is given on the command line
 
 `--dry-run` always wins over `--delete`. `--auto` decides without prompting, but does not allow deletions by itself.
+
+## CSV and JSON Reports
+
+`--csv` and `--json` write a report of every duplicate, in dry runs and real runs alike. Use either or both. Without a path they go to `reports/<time>.csv` and `reports/<time>.json`; or give one, such as `--csv /app/reports/tv.csv`.
+
+There is one CSV row per file. The `action` column is one of:
+
+| Action | Meaning |
+|---|---|
+| `keep` | The copy to keep |
+| `would_delete` | Dry run: would have been deleted |
+| `deleted` / `delete_failed` | Real run: the result |
+| `review` | Not clear-cut, nothing removed. See `reason` |
+| `skipped` | Left alone: your choice, `SKIP_LIST`, or an interrupted run |
 
 ## Preventing Plex Optimized Versions
 
