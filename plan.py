@@ -22,6 +22,11 @@ def copy_key(files):
     return " | ".join(files)
 
 
+def report_path(info):
+    """The path of a copy in reports: inside the library for mirrored servers, otherwise in full."""
+    return info.get("label") or info["file"]
+
+
 def _text(value):
     """Undo the quote the CSV report puts before values that look like a formula."""
     value = str(value or "")
@@ -99,7 +104,7 @@ def plan_servers(rows, configured, chosen):
         return []
     unknown = sorted(n for n in named if n and n not in configured)
     if unknown:
-        raise PlanError("server not in config.json: %s" % ", ".join(unknown))
+        raise PlanError("server or mirror not in config.json: %s. Make a new report if you changed SERVERS" % ", ".join(unknown))
     if "" in named:
         raise PlanError("the server column is empty on some rows")
     return [n for n in configured if n in named and (not chosen or n in chosen)]
@@ -138,7 +143,7 @@ class Plan:
         Compare one title in Plex with the file.
         Returns {'keep': [ids], 'delete': [ids], 'problem': str or None}.
         """
-        copies = {i: copy_key(p["file"]) for i, p in parts.items()}
+        copies = {i: copy_key(report_path(p)) for i, p in parts.items()}
         states = {i: self.state(c) for i, c in copies.items()}
         kept = [i for i, s in states.items() if s == "keep"]
         keep = [i for i in kept if self._same_size(copies[i], parts[i]["file_size"])]

@@ -1,6 +1,6 @@
 """
-Several Plex servers in one config. Each server is a separate run of the script
-with its own reports and logs, so nothing is shared between them.
+Several Plex servers in one config. Independent servers are separate runs of the script, with
+their own reports and logs. Servers with the same MIRROR are handled together in one run.
 """
 import os
 import re
@@ -24,22 +24,49 @@ def server_names(plex_cfg):
     return names
 
 
-def select_server(plex_cfg, name):
-    """Make one server the active one. What it leaves out comes from the PLEX section."""
-    server = next(s for s in plex_cfg["SERVERS"] if s["NAME"] == name)
-    for key in ("SERVER_URL", "AUTH_TOKEN", "LIBRARIES"):
-        plex_cfg[key] = server.get(key) or plex_cfg[key]
+def server_runs(plex_cfg, together=True):
+    """
+    What one run covers: {run name: [server names]}. A mirror is one run, any other server its own.
+    With together=False every server is on its own.
+    """
+    names, runs = server_names(plex_cfg), {}
+    for name, server in zip(names, plex_cfg["SERVERS"]):
+        mirror = str(server.get("MIRROR") or "") if together else ""
+        if mirror and not NAME.fullmatch(mirror):
+            raise ValueError("MIRROR can only have letters, digits, '.', '_' or '-' (got %r)" % mirror)
+        if mirror.lower() in {n.lower() for n in names}:
+            raise ValueError("%r is both a server and a MIRROR" % mirror)
+        runs.setdefault(mirror or name, []).append(name)
+    if len({r.lower() for r in runs}) != len(runs):
+        raise ValueError("two MIRROR names differ only in upper and lower case")
+    for run, members in runs.items():
+        if run not in names and len(members) == 1:
+            raise ValueError("only one server has MIRROR %r" % run)
+    return runs
+
+
+class Server:
+    """One Plex server. What its entry in SERVERS leaves out comes from the PLEX section."""
+
+    def __init__(self, plex_cfg, name=None):
+        own = next((s for s in plex_cfg["SERVERS"] if s["NAME"] == name), {}) if name else {}
+        self.name = name
+        self.url, self.token, self.libraries = (
+            own.get(key) or plex_cfg[key] for key in ("SERVER_URL", "AUTH_TOKEN", "LIBRARIES"))
+        self.plex = None  # the connection
+        self.series = {}  # series key -> TVDB id
+        self.roots = []  # library folders
 
 
 def run_servers(names, parallel, lock=None):
-    """Run the script once per server. Returns the highest exit code."""
+    """Run the script once per name from server_runs. Returns the highest exit code."""
     # Children share the lock, so it stays held until the last of them ends
     options = {"pass_fds": [lock.fileno()]} if lock else {}
     env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
     children, readers, stopped = {}, [], False
 
     def start(name, **kwargs):
-        command = [sys.executable, os.path.realpath(sys.argv[0]), *sys.argv[1:], "--server", name, "--child"]
+        command = [sys.executable, os.path.realpath(sys.argv[0]), *sys.argv[1:], "--child", name]
         children[name] = subprocess.Popen(command, env=env, **options, **kwargs)
         return children[name]
 

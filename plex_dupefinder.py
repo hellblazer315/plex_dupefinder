@@ -7,6 +7,7 @@ import os
 import sys
 import time
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from fnmatch import fnmatch
 from tabulate import tabulate
 from datetime import datetime
@@ -20,10 +21,11 @@ except ImportError:  # Windows
 # === Import Project Config ===
 from config import cfg
 from arr import ArrClient, ArrError
-from conflicts import decide_by_score, decide_with_arr, keep
-from plan import Plan, PlanError, copy_key, plan_servers, read_plan, related_titles
+from conflicts import decide_by_score, decide_with_arr, keep, review
+from mirrors import Listing, combine, inside_library, single
+from plan import Plan, PlanError, copy_key, plan_servers, read_plan, related_titles, report_path
 from report import Report
-from servers import run_servers, select_server, server_names
+from servers import Server, run_servers, server_names, server_runs
 
 # === Ensure URL Compatibility ===
 try:
@@ -75,7 +77,7 @@ parser.add_argument('--json', nargs='?', const='', metavar='PATH', help='Write a
 parser.add_argument('--apply', metavar='PATH', help='Carry out the actions in an edited CSV or JSON report instead of deciding. Only a preview without --delete.')
 parser.add_argument('--only-edited', action='store_true', help='With --apply: only delete rows marked "delete", not the "would_delete" rows the tool wrote.')
 parser.add_argument('--server', action='append', metavar='NAME', help='Only use this server from PLEX > SERVERS. Can be repeated. Default: all of them.')
-parser.add_argument('--child', action='store_true', help=argparse.SUPPRESS)  # started by run_servers, which holds the lock
+parser.add_argument('--child', metavar='RUN', help=argparse.SUPPRESS)  # started by run_servers, which holds the lock
 # Parse the arguments
 args = parser.parse_args()
 if args.only_edited and not args.apply:
@@ -111,32 +113,35 @@ except BlockingIOError:
     print("Stopping: another run is still active.")
     sys.exit(3)
 
-# Several servers: one run each. Dry runs without prompts go side by side, the rest one at a time.
+# Several servers: one run each, or one for all servers of a mirror. Dry runs without prompts go side by side, the rest one at a time.
 try:
     all_servers = server_names(cfg['PLEX'])
+    # Entries with the same path are a problem of one server, so there each is on its own
+    runs = server_runs(cfg['PLEX'], together=not cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY'])
 except ValueError as e:
     sys.exit("Check PLEX > SERVERS in config.json: %s" % e)
 unknown = [name for name in args.server or [] if name not in all_servers]
 if unknown:
     sys.exit("Unknown server: %s. In config.json: %s" % (", ".join(unknown), ", ".join(all_servers) or "no SERVERS"))
-servers = [args.server[-1]] if args.child else [n for n in all_servers if not args.server or n in args.server]
+if args.server:
+    runs = {run: [n for n in names if n in args.server] for run, names in runs.items()}
+chosen = [args.child] if args.child else [run for run, names in runs.items() if names]
 plan_rows = None
 if args.apply:
     try:
         plan_rows = read_plan(args.apply)
         if not args.child:
-            servers = plan_servers(plan_rows, all_servers, args.server)
-            if all_servers and not servers:
+            chosen = plan_servers(plan_rows, list(runs), chosen)
+            if all_servers and not chosen:
                 raise PlanError("it has nothing for the chosen server")
     except PlanError as e:
         sys.exit("Cannot use %s: %s" % (args.apply, e))
-if len(servers) > 1:
+if len(chosen) > 1:
     unattended = cfg['RUNTIME']['AUTO_DELETE'] or cfg['RUNTIME']['SKIP_OTHER_DUPES']
-    sys.exit(run_servers(servers, cfg['RUNTIME']['DRY_RUN'] and unattended, run_lock if fcntl else None))
-server_name = servers[0] if servers else None
-server_suffix = '-' + server_name if server_name else ''
-if server_name:
-    select_server(cfg['PLEX'], server_name)
+    sys.exit(run_servers(chosen, cfg['RUNTIME']['DRY_RUN'] and unattended, run_lock if fcntl else None))
+run_name = chosen[0] if chosen else None
+server_suffix = '-' + run_name if run_name else ''
+servers = {name: Server(cfg['PLEX'], name) for name in (runs[run_name] if run_name else [None])}
 
 ############################################################
 # INIT (LOGGER & PLEX SERVER SETUP)
@@ -152,9 +157,6 @@ tz=timezone(tz_str)
 tz_abbr = datetime.now(tz).strftime('%Z')
 utc_offset = int(datetime.now(tz).strftime('%z')) // 100
 log_tz = {'timezone': tz_abbr, 'utc_offset': utc_offset}
-
-# Global series cache
-series_metadata = {}
 
 # Ensure logger uses correct timezone for timestamps
 logging.Formatter.converter = lambda *args: datetime.now(tz=tz).timetuple()
@@ -176,13 +178,19 @@ logging.getLogger('urllib3.connectionpool').disabled = True
 # Main logger instance for this script
 log = logging.getLogger("Plex_Dupefinder")
 
-# Configure Plex server object using URL and token from config
-try:
-    plex = PlexServer(cfg['PLEX']['SERVER_URL'], cfg['PLEX']['AUTH_TOKEN'])
-except:
-    log.exception("Exception connecting to server %r", cfg['PLEX']['SERVER_URL'], extra=log_tz)
-    print(f"Could not connect to {cfg['PLEX']['SERVER_URL']}. Check SERVER_URL and AUTH_TOKEN in config.json.")
-    exit(1)
+# Connect to each Plex server. Mirrored servers are only handled when all of them answer.
+for server in servers.values():
+    try:
+        server.plex = PlexServer(server.url, server.token)
+    except Exception:
+        log.exception("Exception connecting to server %r", server.url, extra=log_tz)
+        print(f"Could not connect to {server.url}. Check SERVER_URL and AUTH_TOKEN in config.json.")
+        sys.exit(1)
+
+
+def on_server(name):
+    """'[name] ' before messages about one of several mirrored servers."""
+    return "[%s] " % name if len(servers) > 1 else ""
 
 ############################################################
 # PLEX METHODS
@@ -192,12 +200,12 @@ except:
 ############################################################
 
 
-def get_dupes(plex_section_name):
+def get_dupes(plex, plex_section_name):
     """
     Query Plex for duplicate media items in the given library section.
     If configured, only consider items with identical file paths.
     """
-    sec_type = get_section_type(plex_section_name)
+    sec_type = get_section_type(plex, plex_section_name)
     dupe_search_results = plex.library.section(plex_section_name).search(duplicate=True, libtype=sec_type)
 
     dupe_search_results_new = dupe_search_results.copy()
@@ -211,7 +219,7 @@ def get_dupes(plex_section_name):
     return dupe_search_results_new
 
 
-def get_section_type(plex_section_name):
+def get_section_type(plex, plex_section_name):
     """
     Determine whether the given library section contains TV shows or movies.
     Required to perform a proper duplicate search.
@@ -301,7 +309,7 @@ def get_score(media_info):
 
     return int(score)
 
-def get_item_metadata(item, item_metadata=None):
+def get_item_metadata(server, item):
     metadata = {
         'media_type': safe_getattr(item, 'type', default=None, label="Media item has no type"),
         'tmdb_id': 0,
@@ -323,18 +331,16 @@ def get_item_metadata(item, item_metadata=None):
         metadata['season_number'] = safe_getattr(item, 'parentIndex', default=None)
         metadata['episode_number'] = safe_getattr(item, 'index', default=None)
 
-        if series_key in series_metadata:
-            metadata['tvdb_id'] = series_metadata[series_key]['tvdb_id']
+        if series_key in server.series:
+            metadata['tvdb_id'] = server.series[series_key]
         else:
             try:
-                series = plex.fetchItem(series_key)
+                series = server.plex.fetchItem(series_key)
                 for guid in series.guids:
                     if guid.id.startswith("tvdb://"):
                         try:
                             tvdb_id = int(guid.id.replace("tvdb://", "").split("?")[0])
-                            series_metadata[series_key] = {
-                                "tvdb_id": tvdb_id
-                            }
+                            server.series[series_key] = tvdb_id
                             metadata['tvdb_id'] = tvdb_id
                             break
                         except ValueError:
@@ -436,14 +442,14 @@ def get_media_info(item, item_metadata):
     return info
 
 
-# Files already deleted (or simulated) in this run: {paths: status}
+# Files already deleted (or simulated) in this run: {(server, *paths): status}
 handled_files = {}
 
 
-def is_listed(show_key, media_id):
+def is_listed(server, show_key, media_id):
     """Whether Plex still has this copy. None when it does not answer."""
     try:
-        return any(media.id == media_id for media in plex.fetchItem(show_key).media)
+        return any(media.id == media_id for media in server.plex.fetchItem(show_key).media)
     except NotFound:
         return False  # the whole title is gone
     except Exception:
@@ -451,17 +457,17 @@ def is_listed(show_key, media_id):
         return None
 
 
-def delete_and_confirm(show_key, media_id):
+def delete_and_confirm(server, show_key, media_id):
     """
     Delete one copy and wait until Plex no longer lists it.
     Only that counts, not the answer to the request. Returns None, or what is wrong.
     """
-    delete_url = urljoin(cfg['PLEX']['SERVER_URL'], '%s/media/%d' % (show_key, media_id))
+    delete_url = urljoin(server.url, '%s/media/%d' % (show_key, media_id))
     log.debug("Sending DELETE request to %r" % delete_url, extra=log_tz)
     error = None
     refused = False
     try:
-        response = requests.delete(delete_url, headers={'X-Plex-Token': cfg['PLEX']['AUTH_TOKEN']}, timeout=60)
+        response = requests.delete(delete_url, headers={'X-Plex-Token': server.token}, timeout=60)
         if response.status_code != 200:
             error, refused = "Plex answered HTTP %d" % response.status_code, True
     except requests.RequestException:
@@ -469,13 +475,13 @@ def delete_and_confirm(show_key, media_id):
         error = "Plex did not answer"  # it may still be working on it
     for _ in range(1 if refused else 10):
         time.sleep(2)
-        listed = is_listed(show_key, media_id)
+        listed = is_listed(server, show_key, media_id)
         if listed is False:
             return None
     return error or ("Plex still lists it" if listed else "Plex did not confirm it")
 
 
-def delete_item(show_key, media_id, file_size, file_path, full_path):
+def delete_item(server, show_key, media_id, file_size, file_path, full_path):
     """
     Remove a media item by ID and confirm that it is gone.
     Honors DRY_RUN config for previewing deletions.
@@ -488,8 +494,8 @@ def delete_item(show_key, media_id, file_size, file_path, full_path):
 
     # Define success log message formatting
     def log_deletion_result(prefix, emoji):
-        print(f"{emoji} {prefix} {file_path!r}, Size: {file_size_str}")
-        log.info(f"{emoji} {prefix} file: {file_path!r}, Size: {file_size_str}", extra=log_tz)
+        print(f"{emoji} {on_server(server.name)}{prefix} {file_path!r}, Size: {file_size_str}")
+        log.info(f"{emoji} {on_server(server.name)}{prefix} file: {file_path!r}, Size: {file_size_str}", extra=log_tz)
 
     # Track Deletions for Summary
     def track_deletion(file_size):
@@ -498,12 +504,12 @@ def delete_item(show_key, media_id, file_size, file_path, full_path):
         total_deleted_size += file_size
 
     # A multi-episode file is listed under each of its episodes, but there is only one to delete
-    file_key = tuple(full_path)
+    file_key = (server.name, *full_path)
     if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
         file_key += (show_key, media_id)  # here every entry shares one path
     earlier = handled_files.get(file_key)
-    if earlier and (earlier != 'deleted' or is_listed(show_key, media_id) is False):
-        print(f"\t\tAlready handled in this run: {file_path!r}")
+    if earlier and (earlier != 'deleted' or is_listed(server, show_key, media_id) is False):
+        print(f"\t\t{on_server(server.name)}Already handled in this run: {file_path!r}")
         return earlier
 
     if cfg['RUNTIME']['DRY_RUN']:
@@ -513,7 +519,7 @@ def delete_item(show_key, media_id, file_size, file_path, full_path):
         status = 'would_delete'
     else:
         # Perform actual deletion
-        error = delete_and_confirm(show_key, media_id)
+        error = delete_and_confirm(server, show_key, media_id)
         if error:
             log_deletion_result("Deletion failed (%s)" % error, "⚠️")
         else:
@@ -697,6 +703,8 @@ def build_tabulated(parts, items, arr_override_id=None):
     headers = ['choice', 'score', 'id', 'file', 'size', 'duration', 'bitrate', 'resolution', 'codecs']
     if cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
         headers.remove('score')
+    if len(servers) > 1:
+        headers.append('servers')
 
     part_data = []
 
@@ -716,6 +724,8 @@ def build_tabulated(parts, items, arr_override_id=None):
                 ):
                     id_val += " ⭐"
                 tmp.append(id_val)
+            elif 'servers' in k:
+                tmp.append(", ".join(parts[item_id]['on']))
             elif 'file' in k:
                 tmp.append(parts[item_id]['file_short'])
             elif 'size' in k:
@@ -755,16 +765,41 @@ def decide(parts, clients):
     return decide_by_score(parts, cfg['SCORING']['CONFLICTS'])
 
 
-def remove_part(media_id, part_info):
-    """Delete (or simulate deleting) one copy and log the decision. Returns the action taken."""
-    action = delete_item(part_info['show_key'], media_id, part_info['file_size'],
+def remove_part(server, media_id, part_info):
+    """Delete (or simulate deleting) one copy on one server and log the decision. Returns the action taken."""
+    action = delete_item(server, part_info['show_key'], media_id, part_info['file_size'],
                          part_info['file_short'], part_info['file'])
     if action != 'delete_failed':
         write_decision(removed=part_info)
     return action
 
 
-def report_path(value, extension):
+def remove_copy(title, copy_id):
+    """
+    Remove one copy from every server that has it. One server failing does not stop the others.
+    Returns (action, servers it failed on).
+    """
+    info = title.parts[copy_id]
+    print("❌ Removing %s 🆔%d" % (info['file_short'], copy_id))
+    done = {name: remove_part(servers[name], media_id, title.listings[name].parts[media_id])
+            for name, media_id in info['on'].items()}
+    failed = [name for name, action in done.items() if action == 'delete_failed']
+    return 'delete_failed' if failed else next(iter(done.values())), failed
+
+
+def failure_note(failed):
+    """What to add to the reason when mirrored servers did not all delete a file."""
+    names = sorted({name for found in failed for name in found if name})
+    return "; not deleted on %s" % ", ".join(names) if names and len(servers) > 1 else ""
+
+
+def is_skipped(title, copy_id):
+    """Whether SKIP_LIST matches the path of this copy on any server."""
+    return any(is_skip_list(title.listings[name].parts[media_id]['file'])
+               for name, media_id in title.parts[copy_id]['on'].items())
+
+
+def output_path(value, extension):
     """
     Turn a --csv/--json value into a path. The bare option uses reports/<time>.<extension>.
     The server name is added when there are several, so they do not overwrite each other.
@@ -808,11 +843,12 @@ def choose_copy(title, parts, clients):
     return None
 
 
-def check_copies(item, parts, kept, removed):
+def check_copies(listing, kept, removed):
     """
     Ask Plex to look at the files of a title again. Returns what is wrong, or None.
     A file to remove may be missing already: then its entry in Plex still has to go.
     """
+    item, parts, name = listing.item, listing.parts, listing.server.name
     try:
         item.reload(timeout=90)
     except Exception:
@@ -821,16 +857,29 @@ def check_copies(item, parts, kept, removed):
     now = {media.id: media for media in item.media}
     for media_id in list(kept) + list(removed):
         media = now.get(media_id)
-        if not media and media_id not in kept and handled_files.get(tuple(parts[media_id]['file'])) == 'deleted':
+        if not media and media_id not in kept and handled_files.get((name, *parts[media_id]['file'])) == 'deleted':
             continue  # this run deleted it under another episode
         if not media or [p.file for p in media.parts] != parts[media_id]['file'] \
                 or sum(p.size or 0 for p in media.parts) != parts[media_id]['file_size']:
             return "the copies changed during this run"
         missing = all(getattr(p, 'exists', None) is False for p in media.parts)
         if missing and media_id not in kept:
-            print("ℹ️ Already gone from disk, still listed in Plex: %s" % parts[media_id]['file_short'])
+            print("ℹ️ %sAlready gone from disk, still listed in Plex: %s" % (on_server(name), parts[media_id]['file_short']))
         elif any(getattr(p, 'exists', None) is False or getattr(p, 'accessible', None) is False for p in media.parts):
             return "a file is missing or cannot be read"
+    return None
+
+
+def check_servers(title, kept, removed):
+    """Check a title on every server that would lose a copy. Returns what is wrong, or None."""
+    for name in title.unprotected(kept, removed):
+        return "%sno copy that would be kept" % on_server(name)
+    for name, listing in title.listings.items():
+        there = {i: info['on'][name] for i, info in title.parts.items() if name in info['on']}
+        if any(i in there for i in removed):
+            problem = check_copies(listing, [there[i] for i in kept if i in there], [there[i] for i in removed if i in there])
+            if problem:
+                return on_server(name) + problem
     return None
 
 
@@ -863,11 +912,11 @@ def hand_over_tracking(parts, check, clients, rescans):
     return "imported the kept file into %s" % client.kind
 
 
-def apply_plan(plan, queue, plex_items, clients, report):
+def apply_plan(plan, titles, clients, report):
     """Delete what an edited report says. A title with any problem is left alone completely."""
     rescans = set()  # (client, series or movie id) whose tracked file was replaced
     try:
-        apply_titles(plan, queue, plex_items, clients, report, rescans)
+        apply_titles(plan, titles, clients, report, rescans)
     finally:
         for client, title_id in rescans:
             try:
@@ -876,43 +925,56 @@ def apply_plan(plan, queue, plex_items, clients, report):
                 print("⚠️ Rescan it in %s yourself: %s" % (client.kind, e))
 
 
-def apply_titles(plan, queue, plex_items, clients, report, rescans):
+def apply_titles(plan, titles, clients, report, rescans):
     """Go through the titles of apply_plan."""
-    titles = {key: parts for key, (_, _, parts) in queue.items()}
-    checks = {key: plan.title(parts) for key, parts in titles.items()}
-    verified = {}  # Plex key -> problem or None; each title is checked again once
+    by_key = {title.key: title for title in titles}
+    checks = {key: plan.title(title.parts) for key, title in by_key.items()}
+    listed = {name: {t.key: t.on(name) for t in titles if t.on(name)} for name in servers}
+    verified = {}  # (Plex key, server) -> problem or None; each title is checked again once
     found = set()
     applied = refused = 0
 
-    def verify(key):
-        if key not in verified:
-            check = checks[key]
-            verified[key] = check['problem'] or (
-                check_copies(plex_items[key], titles[key], check['keep'], check['delete'])
-                if check['keep'] else "no copy is marked keep")
-        return verified[key]
+    def verify(key, name):
+        """Whether a title still has a kept copy on this server, with its files as they were scanned."""
+        if (key, name) not in verified:
+            check, on = checks[key], by_key[key].on(name)
+            problem = check['problem'] or by_key[key].problem
+            if not problem and not any(i in on for i in check['keep']):
+                problem = "no copy is marked keep" if len(servers) == 1 else "the copy to keep is not on this server"
+            if not problem:
+                there = {i: by_key[key].parts[i]['on'][name] for i in on}
+                problem = check_copies(by_key[key].listings[name], [there[i] for i in check['keep'] if i in on],
+                                       [there[i] for i in check['delete'] if i in on])
+            verified[key, name] = problem and on_server(name) + problem
+        return verified[key, name]
 
     def problem_with(key):
-        if checks[key]['problem']:
-            return checks[key]['problem']
-        if any(is_skip_list(titles[key][i]['file']) for i in checks[key]['delete']):
+        title, check = by_key[key], checks[key]
+        if title.problem or check['problem']:
+            return title.problem or check['problem']
+        if any(is_skipped(title, i) for i in check['delete']):
             return "in SKIP_LIST"
-        related = related_titles(key, titles, checks[key]['delete'], checks[key]['keep'])
-        if related is None:
-            return "a file to delete also holds an episode that has no other copy"
-        if verify(key):
-            return verify(key)
-        for other in related:
-            if verify(other):
-                return "a file to delete also holds %s: %s" % (queue[other][1], verify(other))
+        for name in title.listings:
+            on = title.on(name)
+            delete = [i for i in check['delete'] if i in on]
+            if not delete:
+                continue
+            related = related_titles(key, listed[name], delete, [i for i in check['keep'] if i in on])
+            if related is None:
+                return on_server(name) + "a file to delete also holds an episode that has no other copy"
+            if verify(key, name):
+                return verify(key, name)
+            for other in related:
+                if verify(other, name):
+                    return "a file to delete also holds %s: %s" % (by_key[other].name, verify(other, name))
         return None
 
-    for key, (section, title, parts) in queue.items():
-        check = checks[key]
+    for key, title in by_key.items():
+        check, parts = checks[key], title.parts
         if not check['delete']:
             continue
-        found.update(copy_key(parts[i]['file']) for i in check['delete'])
-        print("\n%s" % title)
+        found.update(copy_key(report_path(parts[i])) for i in check['delete'])
+        print("\n%s" % title.name)
         problem = problem_with(key)
         note = None
         if not problem:
@@ -923,32 +985,172 @@ def apply_titles(plan, queue, plex_items, clients, report, rescans):
         if problem:
             refused += 1
             print("🔎 Not applied: %s" % problem)
-            log.info("Not applied: %r - %s", title, problem, extra=log_tz)
-            report.add(section, title, parts, 'not_applied', problem, {i: 'skipped' for i in parts})
+            log.info("Not applied: %r - %s", title.name, problem, extra=log_tz)
+            report.add(title.section, title.name, parts, 'not_applied', problem, {i: 'skipped' for i in parts})
             continue
         applied += 1
         reason = "from the edited report"
         if note:
             print("ℹ️ %s" % note)
             reason += "; " + note
-        actions = {}
-        write_decision(title=title)
+        actions, failed = {}, []
+        write_decision(title=title.name)
         for media_id in check['keep']:
             print("✅ Keeping %s 🆔%d" % (parts[media_id]['file_short'], media_id))
             write_decision(keeping=parts[media_id])
             actions[media_id] = 'keep'
         try:
             for media_id in check['delete']:
-                print("❌ Removing %s 🆔%d" % (parts[media_id]['file_short'], media_id))
-                actions[media_id] = remove_part(media_id, parts[media_id])
+                actions[media_id], failures = remove_copy(title, media_id)
+                failed.append(failures)
         finally:
-            report.add(section, title, parts, 'resolved', reason, {i: actions.get(i, 'skipped') for i in parts})
+            report.add(title.section, title.name, parts, 'resolved', reason + failure_note(failed),
+                       {i: actions.get(i, 'skipped') for i in parts})
 
     gone = {copy: title for copy, title in plan.deletions().items() if copy not in found}
     for copy, title in gone.items():
         print("🔎 Not applied, no longer a duplicate in Plex: %s - %s" % (title, copy))
     print("\nFrom the edited report: %d titles applied, %d not applied, %d files no longer listed as duplicates."
           % (applied, refused, len(gone)))
+
+
+############################################################
+# SCANNING
+# Reads the duplicates from each server. Mirrored servers are read side by side
+# and brought together into one list of titles.
+############################################################
+
+
+def title_of(item):
+    """A readable title for logs and reports."""
+    if item.type == 'episode':
+        # Handle occasional "None" index value
+        if item.index is None:
+            return "%s - %s - %s" % (item.grandparentTitle, item.seasonEpisode, item.title)
+        return "%s - %02dx%02d - %s" % (item.grandparentTitle, int(item.parentIndex), int(item.index), item.title)
+    return item.title if item.type == 'movie' else 'Unknown'
+
+
+def read_item(server, section, item):
+    """Collect the copies of one Plex item, without optimized versions."""
+    title = title_of(item)
+    log.info("%sProcessing: %r", on_server(server.name), title, extra=log_tz)
+
+    # If configured, revalidate media file existence and log the latest status for debugging
+    if cfg['RUNTIME']['FIND_UNAVAILABLE']:
+        if all(part.exists for media in item.media for part in media.parts):
+            # If all files are already marked as available, log it and move on
+            log.debug("All media is available for %s", item.title, extra=log_tz)
+        else:
+            # If any files are marked unavailable, tell Plex to recheck to verify
+            log.debug("Reloading %s", item.title, extra=log_tz)
+            item.reload(timeout=90)  # Force a Plex scan to confirm status
+        for media in item.media:
+            for part in media.parts:
+                log.debug("%r,%r -- %s exists = %s; size = %s", media.id, part.id, part.file, part.exists, part.size, extra=log_tz)
+
+    # Loop through returned parts for media item (copy 1, copy 2...)
+    item_metadata = get_item_metadata(server, item)
+    parts = {}
+    for part in item.media:
+        # Extract metadata and file info from media part
+        part_info = get_media_info(part, item_metadata)
+
+        # Skip Plex-optimized versions
+        if part.isOptimizedVersion:
+            log.info("ID: %r (%r) -- Skipping optimized version", part.id, part_info['file_short'], extra=log_tz)
+            print("ID: %r (%r) -- Skipping optimized version" % (part.id, part_info['file_short']))
+            continue
+        elif cfg['RUNTIME']['SKIP_PLEX_VERSIONS_FOLDER'] and any("\\Plex Versions\\" in file_path for file_path in part_info['file']):
+            # Skip is "isOptimizedVersion" is not set but file is in a "\\Plex Versions\\" folder
+            log.info("ID: %r (%r) -- Skipping Plex Versions; isOptimizedVersion = %r", part.id, part_info['file_short'], part.isOptimizedVersion, extra=log_tz)
+            print("ID: %r (%r) -- Skipping Plex Versions; isOptimizedVersion = %r" % (part.id, part_info['file_short'], part.isOptimizedVersion))
+            continue
+
+        # Log all other instances in case troubleshooting is needed
+        log.debug("ID: %r (%r) -- Including; isOptimizedVersion = %r", part.id, part_info['file_short'], part.isOptimizedVersion, extra=log_tz)
+
+        # Score media if not just matching file paths
+        if not cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
+            part_info['score'] = get_score(part_info)
+
+        # Store the Plex key needed for deletion
+        part_info['show_key'] = item.key
+
+        # Log summary of metadata and score for this media file
+        log.info("ID: %r - Score: %s - Meta:\n%r", part.id, part_info.get('score', 'N/A'), part_info, extra=log_tz)
+
+        # Add the part to our collection of candidates to evaluate
+        parts[part.id] = part_info
+    return Listing(server, item, section, title, parts)
+
+
+def scan(server):
+    """All titles with more than one copy on one server."""
+    found = {}  # by Plex key
+    for section in server.libraries:
+        dupes = get_dupes(server.plex, section)
+        print("%sFound %d dupes for section %r" % (on_server(server.name), len(dupes), section))
+        for item in dupes:
+            listing = read_item(server, section, item)
+            if len(listing.parts) > 1:
+                found[item.key] = listing
+            else:
+                # If only one file remains, skip it
+                log.info("No duplicates after ignoring optimized versions for : %r", item.title, extra=log_tz)
+                print("No duplicates after ignoring optimized versions for : %r" % item.title)
+    return list(found.values())
+
+
+def index_files(server, page=1000):
+    """
+    Where every file of one server is: {path inside the library: [(section, Plex key)]}.
+    Reads the plain answer from Plex: building an object for each title takes minutes in a large library.
+    """
+    print("%sListing all files, to find copies that are no duplicates there..." % on_server(server.name))
+    index = {}
+    for name in server.libraries:
+        section, start, total = server.plex.library.section(name), 0, 1
+        query = "/library/sections/%s/all?type=%d" % (section.key, 4 if section.type == 'show' else 1)
+        while start < total:
+            answer = server.plex.query(query, timeout=120, headers={
+                'X-Plex-Container-Start': str(start), 'X-Plex-Container-Size': str(page)})
+            total = int(answer.get('totalSize') or answer.get('size') or 0)
+            start += page
+            for item in answer:
+                for media in item.iter('Media'):
+                    label = tuple(inside_library(p.get('file') or '', server.roots) for p in media.iter('Part'))
+                    index.setdefault(label, []).append((name, item.get('key')))
+    return index
+
+
+def scan_servers():
+    """Every title to decide on. Mirrored servers must all answer, or the run stops."""
+    if len(servers) == 1:
+        return [single(listing) for listing in scan(*servers.values())]
+    with ThreadPoolExecutor(len(servers)) as pool:
+        for server in servers.values():
+            server.roots = [path for section in server.libraries for path in server.plex.library.section(section).locations]
+        scans = dict(zip(servers, pool.map(scan, servers.values())))
+        indexes = {}
+
+        def find(name, label):
+            """Listings with this file on a server, also when it is no duplicate there."""
+            if name not in indexes:
+                indexes[name] = index_files(servers[name])
+            found = {key: read_item(servers[name], section, servers[name].plex.fetchItem(key))
+                     for section, key in indexes[name].get(label, [])}
+            return [x for x in found.values() if any(
+                tuple(inside_library(f, servers[name].roots) for f in info['file']) == label for info in x.parts.values())]
+
+        titles = combine(scans, find)
+    counts = [sum(name in info['on'] for t in titles for info in t.parts.values()) for name in servers]
+    shared = sum(len(info['on']) == len(servers) for t in titles for info in t.parts.values())
+    print("Together: %d titles. Copies on %s; on all of them: %d" % (
+        len(titles), ", ".join("%s: %d" % pair for pair in zip(servers, counts)), shared))
+    if titles and not shared:
+        print("⚠️ No file is on all servers. Check that their libraries are the same below the library folders.")
+    return titles
 
 
 ############################################################
@@ -970,91 +1172,14 @@ if __name__ == "__main__":
         print("Stopping: %s. Check its url and api_key in config.json." % e)
         sys.exit(2)
 
-    report = Report(cfg['RUNTIME']['DRY_RUN'], cfg['PLEX']['LIBRARIES'],
-                    report_path(args.csv, 'csv'), report_path(args.json, 'json'), server_name)
+    report = Report(cfg['RUNTIME']['DRY_RUN'], next(iter(servers.values())).libraries,
+                    output_path(args.csv, 'csv'), output_path(args.json, 'json'), run_name, list(servers))
     if args.apply and any(p and os.path.realpath(p) == os.path.realpath(args.apply) for p in report.paths.values()):
         sys.exit("Stopping: the new report would overwrite %s" % args.apply)
 
-    process_later = {} # Queue of media items to decide on after scanning, by Plex key
-    plex_items = {}  # The Plex items themselves, to check them again before --apply deletes
-
     # Process Sections/Libraries
     print("Finding dupes...")
-    for section in cfg['PLEX']['LIBRARIES']:
-        dupes = get_dupes(section)
-        print("Found %d dupes for section %r" % (len(dupes), section))
-        # Loop over duplicates in section
-        for item in dupes:
-            # Compose friendly title string for logging
-            if item.type == 'episode':
-                # Handle occasional "None" index value
-                if item.index is None:
-                    title = "%s - %s - %s" % (item.grandparentTitle, item.seasonEpisode, item.title)
-                else:
-                    title = "%s - %02dx%02d - %s" % (item.grandparentTitle, int(item.parentIndex), int(item.index), item.title)
-            elif item.type == 'movie':
-                title = item.title
-            else:
-                title = 'Unknown'
-
-            log.info("Processing: %r", title, extra=log_tz)
-
-            # If configured, revalidate media file existence and log the latest status for debugging
-            if cfg['RUNTIME']['FIND_UNAVAILABLE']:
-                if all(part.exists for media in item.media for part in media.parts):
-                    # If all files are already marked as available, log it and move on
-                    log.debug("All media is available for %s", item.title, extra=log_tz)
-                else:
-                    # If any files are marked unavailable, tell Plex to recheck to verify
-                    log.debug("Reloading %s", item.title, extra=log_tz)
-                    item.reload(timeout=90)  # Force a Plex scan to confirm status
-                media = parts = {}
-                for media in item.media:
-                    for part in media.parts:
-                        log.debug("%r,%r -- %s exists = %s; size = %s", media.id, part.id, part.file, part.exists, part.size, extra=log_tz)
-                            
-            # Loop through returned parts for media item (copy 1, copy 2...)
-            item_metadata = get_item_metadata(item)
-            parts = {}
-            for part in item.media:
-                # Extract metadata and file info from media part
-                part_info = get_media_info(part, item_metadata)
-                
-                # Skip Plex-optimized versions
-                if part.isOptimizedVersion:
-                    log.info("ID: %r (%r) -- Skipping optimized version", part.id, part_info['file_short'], extra=log_tz)
-                    print("ID: %r (%r) -- Skipping optimized version" % (part.id, part_info['file_short']))
-                    continue
-                elif cfg['RUNTIME']['SKIP_PLEX_VERSIONS_FOLDER'] and any("\\Plex Versions\\" in file_path for file_path in part_info['file']):
-                    # Skip is "isOptimizedVersion" is not set but file is in a "\\Plex Versions\\" folder
-                    log.info("ID: %r (%r) -- Skipping Plex Versions; isOptimizedVersion = %r", part.id, part_info['file_short'], part.isOptimizedVersion, extra=log_tz)
-                    print("ID: %r (%r) -- Skipping Plex Versions; isOptimizedVersion = %r" % (part.id, part_info['file_short'], part.isOptimizedVersion))
-                    continue
-                
-                # Log all other instances in case troubleshooting is needed                
-                log.debug("ID: %r (%r) -- Including; isOptimizedVersion = %r", part.id, part_info['file_short'], part.isOptimizedVersion, extra=log_tz)
-                                
-                # Score media if not just matching file paths
-                if not cfg['RUNTIME']['FIND_DUPLICATE_FILEPATHS_ONLY']:
-                    part_info['score'] = get_score(part_info)
-                    
-                # Store the Plex key needed for deletion
-                part_info['show_key'] = item.key
-                
-                # Log summary of metadata and score for this media file
-                log.info("ID: %r - Score: %s - Meta:\n%r", part.id, part_info.get('score', 'N/A'), part_info, extra=log_tz)
-                
-                # Add the part to our collection of candidates to evaluate
-                parts[part.id] = part_info
-
-            # If more than one file remains, add it to the queue for later processing
-            if len(parts) > 1:
-                process_later[item.key] = (section, title, parts)
-                plex_items[item.key] = item
-            else:
-                # If only one file remains, skip it
-                log.info("No duplicates after ignoring optimized versions for : %r", item.title, extra=log_tz)
-                print("No duplicates after ignoring optimized versions for : %r" % item.title)
+    titles = scan_servers()
 
     # Define global variables for deletion stats
     total_deleted_files = 0
@@ -1062,7 +1187,7 @@ if __name__ == "__main__":
 
     ############################################################
     # PROCESS_DUPLICATES
-    # For each media item queued in process_later:
+    # For each title:
     # - Handle missing files (FIND_UNAVAILABLE)
     # - Handle .ts files if unnecessary (FIND_EXTRA_TS)
     # - Score and select the best version to keep
@@ -1072,38 +1197,41 @@ if __name__ == "__main__":
     completed = False
     try:
         if args.apply:
-            apply_plan(Plan(plan_rows, server_name, args.only_edited), process_later, plex_items, arr_clients, report)
-        for key, (section, item, parts) in [] if args.apply else process_later.items():
-            # Copies removed by the two cleanup steps must not be considered again below
-            removed = {}
+            apply_plan(Plan(plan_rows, run_name, args.only_edited), titles, arr_clients, report)
+        for title in [] if args.apply else titles:
+            section, item = title.section, title.name
+            for name, listing in title.listings.items():
+                # Copies removed by the two cleanup steps must not be considered again below
+                removed = {}
 
-            # Remove all unavailable media that are not in SKIP_LIST
-            if cfg['RUNTIME']['FIND_UNAVAILABLE']:
-                for media_id, part_info in parts.items():
-                    if part_info['file_exists'] or should_skip_deletion(media_id, part_info, context="UNAVAILABLE"):
-                        continue
-                    if not removed:
-                        write_decision(title=item)
-                    print("Removing unavailable media : %r - %r" % (media_id, part_info['file_short']))
-                    removed[media_id] = remove_part(media_id, part_info)
-
-            # Remove .ts files, but only if a copy of another type remains
-            if cfg['RUNTIME']['FIND_EXTRA_TS']:
-                left = {i: p for i, p in parts.items() if i not in removed}
-                extra_ts = {i: p for i, p in left.items() if set(p['file_exts']) == {'.ts'}}
-                if any(p['file_exists'] and '.ts' not in p['file_exts'] for p in left.values()):
-                    for media_id, part_info in extra_ts.items():
-                        if should_skip_deletion(media_id, part_info, context="EXTRA_TS", check_file_size=False):
+                # Remove all unavailable media that are not in SKIP_LIST
+                if cfg['RUNTIME']['FIND_UNAVAILABLE']:
+                    for media_id, part_info in listing.parts.items():
+                        if part_info['file_exists'] or should_skip_deletion(media_id, part_info, context="UNAVAILABLE"):
                             continue
                         if not removed:
                             write_decision(title=item)
-                        print("Removing extra TS media : %r - %r" % (media_id, part_info['file_short']))
-                        removed[media_id] = remove_part(media_id, part_info)
+                        print("Removing unavailable media : %r - %r" % (media_id, part_info['file_short']))
+                        removed[media_id] = remove_part(listing.server, media_id, part_info)
 
-            if removed:
-                cleaned = {i: parts[i] for i in removed}
-                report.add(section, item, cleaned, 'cleanup', "unavailable or extra .ts file", removed)
-                parts = {i: p for i, p in parts.items() if i not in removed}
+                # Remove .ts files, but only if a copy of another type remains
+                if cfg['RUNTIME']['FIND_EXTRA_TS']:
+                    left = {i: p for i, p in listing.parts.items() if i not in removed}
+                    extra_ts = {i: p for i, p in left.items() if set(p['file_exts']) == {'.ts'}}
+                    if any(p['file_exists'] and '.ts' not in p['file_exts'] for p in left.values()):
+                        for media_id, part_info in extra_ts.items():
+                            if should_skip_deletion(media_id, part_info, context="EXTRA_TS", check_file_size=False):
+                                continue
+                            if not removed:
+                                write_decision(title=item)
+                            print("Removing extra TS media : %r - %r" % (media_id, part_info['file_short']))
+                            removed[media_id] = remove_part(listing.server, media_id, part_info)
+
+                if removed:
+                    cleaned = {i: dict(listing.parts[i], on={name: i}) for i in removed}
+                    report.add(section, item, cleaned, 'cleanup', "unavailable or extra .ts file", removed)
+                    title.drop(name, removed)
+            parts = title.parts
 
             if cfg['RUNTIME']['SKIP_OTHER_DUPES'] or len(parts) < 2:
                 continue
@@ -1117,12 +1245,21 @@ if __name__ == "__main__":
             if cfg['RUNTIME']['AUTO_DELETE']:
                 print("\nDetermining best media item to keep for %r ..." % item)
                 decision = decide(parts, arr_clients)
+                issue = title.problem or title.doubt
+                if issue:
+                    decision = review(issue, decision['keep'] or decision['recommended'])
                 if not decision['keep']:
                     print("🔎 Needs review, nothing removed: %s" % decision['reason'])
                     log.info("Needs review: %r - %s", item, decision['reason'], extra=log_tz)
                     report.add(section, item, parts, 'review', decision['reason'], {}, decision['recommended'])
                     continue
             else:
+                if title.problem:
+                    print("🔎 %r needs review, nothing removed: %s" % (item, title.problem))
+                    report.add(section, item, parts, 'review', title.problem, {})
+                    continue
+                if title.doubt:
+                    print("\n⚠️ Check this one: %s" % title.doubt)
                 chosen = choose_copy(item, parts, arr_clients)
                 if not chosen:
                     print("Skipping deletion(s) for %r" % item)
@@ -1131,31 +1268,35 @@ if __name__ == "__main__":
                 decision = keep(chosen, "chosen by user")
 
             keep_id = decision['keep']
-            if not cfg['RUNTIME']['DRY_RUN']:
-                # Never remove anything unless the copy to keep is really there
-                problem = check_copies(plex_items[key], parts, [keep_id], [i for i in parts if i != keep_id])
-                if problem:
-                    print("🔎 Needs review, nothing removed: %s" % problem)
-                    log.info("Needs review: %r - %s", item, problem, extra=log_tz)
-                    report.add(section, item, parts, 'review', problem, {}, keep_id)
-                    continue
+            unwanted = [i for i in parts if i != keep_id and not (cfg['RUNTIME']['AUTO_DELETE'] and is_skipped(title, i))]
+            # Never remove anything from a server unless the copy to keep is really there
+            problem = None
+            for name in title.unprotected([keep_id], unwanted):
+                problem = "the copy to keep is not on %s" % name
+            if not problem and not cfg['RUNTIME']['DRY_RUN']:
+                problem = check_servers(title, [keep_id], unwanted)
+            if problem:
+                print("🔎 Needs review, nothing removed: %s" % problem)
+                log.info("Needs review: %r - %s", item, problem, extra=log_tz)
+                report.add(section, item, parts, 'review', problem, {}, keep_id)
+                continue
             print("✅ Keeping %s 🆔%d (%s)" % (parts[keep_id]['file_short'], keep_id, decision['reason']))
             write_decision(title=item, keeping=parts[keep_id])
-            actions = {keep_id: 'keep'}
+            actions, failed = {keep_id: 'keep'}, []
             try:
                 for media_id, part_info in parts.items():
                     if media_id == keep_id:
                         continue
-                    if cfg['RUNTIME']['AUTO_DELETE'] and is_skip_list(part_info['file']):
+                    if media_id not in unwanted:
                         print("☑️ Not removing, in SKIP_LIST: %s 🆔%d" % (part_info['file_short'], media_id))
                         actions[media_id] = 'skipped'
                         continue
-                    print("❌ Removing %s 🆔%d" % (part_info['file_short'], media_id))
-                    actions[media_id] = remove_part(media_id, part_info)
+                    actions[media_id], failures = remove_copy(title, media_id)
+                    failed.append(failures)
             finally:
                 # Copies not reached because of an interrupt are reported as skipped
                 actions = {i: actions.get(i, 'skipped') for i in parts}
-                report.add(section, item, parts, 'resolved', decision['reason'], actions, keep_id)
+                report.add(section, item, parts, 'resolved', decision['reason'] + failure_note(failed), actions, keep_id)
         completed = True
     except KeyboardInterrupt:
         print("\n⛔️ Process interrupted by user.")
@@ -1167,6 +1308,8 @@ if __name__ == "__main__":
         summary = "%s: %d files, %.2f GB. Needs review: %d titles." % (
             would, total_deleted_files, total_deleted_size / (1024 ** 3),
             sum(t['outcome'] == 'review' for t in report.titles))
+        if len(servers) > 1:
+            summary += " Counted on each of the %d servers." % len(servers)
         print("\n" + summary)
         log.info(summary, extra=log_tz)
         for path in report.write(completed):

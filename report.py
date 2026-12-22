@@ -4,7 +4,9 @@ import json
 import os
 from datetime import datetime, timezone
 
-FIELDS = ["server", "library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
+from plan import report_path
+
+FIELDS = ["server", "found_on", "library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
           "file", "size_bytes", "resolution", "width", "height", "video_codec", "bitrate_kbps",
           "audio_codec", "audio_channels", "duration_ms", "arr_tracked", "quality", "release_group",
           "group_source", "custom_format_score", "custom_formats", "scoring_name",
@@ -20,11 +22,20 @@ def _cell(value):
     return value
 
 
+def media_ids(media_id, info):
+    """The Plex id of a copy, for mirrored servers one for each: 'one:12 | two:34'."""
+    if "label" in info:
+        return " | ".join("%s:%s" % on for on in info["on"].items())
+    return media_id
+
+
 class Report:
-    def __init__(self, dry_run, libraries, csv_path=None, json_path=None, server=None):
+    def __init__(self, dry_run, libraries, csv_path=None, json_path=None, server=None, servers=()):
         self.paths = {"csv": csv_path, "json": json_path}
         self.server = server
         self.meta = {"server": server, "started": self._now(), "dry_run": dry_run, "libraries": list(libraries)}
+        if len(servers) > 1:
+            self.meta["mirrored_servers"] = list(servers)
         self.titles = []
 
     @staticmethod
@@ -39,7 +50,8 @@ class Report:
             files.append({
                 "action": actions.get(media_id, outcome),
                 "recommended_keep": media_id == recommended,
-                "file": info["file"],
+                "found_on": [name for name in info.get("on", ()) if name],
+                "file": report_path(info),
                 "size_bytes": info["file_size"],
                 "resolution": info["video_resolution"],
                 "width": info["video_width"],
@@ -57,8 +69,8 @@ class Report:
                 "custom_formats": rating.get("custom_formats", []),
                 "scoring_name": rating.get("scoring_name"),
                 "dupefinder_score": info.get("score"),
-                "plex_media_id": media_id,
-                "plex_key": info["show_key"],
+                "plex_media_id": media_ids(media_id, info),
+                "plex_key": info.get("title_key") or info["show_key"],
             })
         self.titles.append({"library": library, "title": title,
                             "media_type": next(iter(parts.values()))["media_type"],
