@@ -8,8 +8,9 @@ def test_dry_run_writes_csv_and_json(pair):
     path = pair.dir / "sub" / "out.csv"
     assert pair.dry("--csv", str(path)) == {1: "keep", 2: "would_delete"}
     with open(path, encoding="utf-8-sig", newline="") as fp:
-        assert [(r["action"], r["size_gb"], r["size_bytes"]) for r in csv.DictReader(fp)] == [
-            ("keep", "2.00", str(2 * GB)), ("would_delete", "2.00", str(2 * GB))]
+        assert [(r["action"], r["size_gb"], r["size_bytes"], r["duration_min"], r["duration_ms"])
+                for r in csv.DictReader(fp)] == [
+            ("keep", "2.00", str(2 * GB), "40.0", "2400000"), ("would_delete", "2.00", str(2 * GB), "40.0", "2400000")]
     meta = pair.report["meta"]
     assert meta["completed"] is True and meta["dry_run"] is True
     assert meta["totals"]["would_delete"] == {"files": 1, "size_bytes": 2 * GB}

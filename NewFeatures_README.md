@@ -36,7 +36,7 @@ Every run is a dry run unless **both** of these are true:
 
 `--csv` and `--json` write a report of every duplicate, in dry runs and real runs alike. Use either or both. Without a path they go to `reports/<time>.csv` and `reports/<time>.json`; or give one, such as `--csv /app/reports/tv.csv`.
 
-There is one CSV row per file. `size_gb` is there to read and sort by; `size_bytes` is the exact size that `--apply` checks. The `action` column is one of:
+There is one CSV row per file. `size_gb` and `duration_min` are there to read and sort by; `size_bytes` is the exact size that `--apply` checks. The `action` column is one of:
 
 | Action | Meaning |
 |---|---|

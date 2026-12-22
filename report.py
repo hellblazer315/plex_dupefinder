@@ -8,8 +8,8 @@ from plan import report_path
 
 FIELDS = ["server", "found_on", "library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
           "file", "size_gb", "size_bytes", "resolution", "width", "height", "video_codec", "bitrate_kbps",
-          "audio_codec", "audio_channels", "duration_ms", "arr_tracked", "quality", "release_group",
-          "group_source", "custom_format_score", "custom_formats", "scoring_name",
+          "audio_codec", "audio_channels", "duration_min", "duration_ms", "arr_tracked", "quality",
+          "release_group", "group_source", "custom_format_score", "custom_formats", "scoring_name",
           "dupefinder_score", "plex_media_id", "plex_key"]
 
 
@@ -100,7 +100,8 @@ class Report:
                     for title in self.titles:
                         for f in title["files"]:
                             row = dict({"server": self.server}, **{k: v for k, v in title.items() if k != "files"})
-                            row.update(f, size_gb="%.2f" % (f["size_bytes"] / 1024 ** 3))
+                            row.update(f, size_gb="%.2f" % (f["size_bytes"] / 1024 ** 3),
+                                       duration_min="%.1f" % (f["duration_ms"] / 60000) if f["duration_ms"] else "")
                             writer.writerow({k: _cell(v) for k, v in row.items()})
             written.append(path)
         return written
