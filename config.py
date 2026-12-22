@@ -15,7 +15,7 @@ config_path = os.path.join(os.path.dirname(os.path.realpath(sys.argv[0])), 'conf
 
 base_config = {
     'RUNTIME': {  # Overarching category for settings that affect the runtime
-        'DRY_RUN': False,  # Simulate deletions without applying them
+        'DRY_RUN': True,  # Simulate deletions; must be False AND --delete given to really delete
         'AUTO_DELETE': False,  # Whether to auto-delete lowest scored dupes
         'FIND_DUPLICATE_FILEPATHS_ONLY': False,  # Only mark duplicates with identical filepaths
         'SKIP_OTHER_DUPES': False,  # Skip interactive/automatic deletion of other duplicates

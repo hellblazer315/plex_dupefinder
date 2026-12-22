@@ -86,7 +86,7 @@ class World:
     def live(self, **kwargs):
         """A real run. Returns the ids of the deleted copies."""
         self.deleted = []
-        self.run(**kwargs)
+        self.run("--delete", **kwargs)
         return self.deleted
 
     def run(self, *args, arr=True, runtime=None, **config):

@@ -11,12 +11,16 @@ This document outlines the additional features added to the Plex Dupefinder Pyth
 - [Additional Scoring Options](#additional-scoring-options)
 - [Activity Log Date & Timezone](#activity-log-date--timezone)
 - [Radarr & Sonarr Support](#radarr--sonarr-support)
+- [Upgrading](#upgrading)
 
 ## Dry Run Option
 
-The dry run option allows users to simulate the deletion process without actually deleting any files. This option is configured using the `DRY_RUN` parameter in the `config.json` file. When enabled, Plex Dupefinder will log potential delete operations without carrying them out.
+Every run is a dry run unless **both** of these are true:
 
-Users can also pass the `--dry-run` parameter from the command line to temporarily activate this feature.
+- `DRY_RUN` is `false` in `config.json`
+- `--delete` is given on the command line
+
+`--dry-run` always wins over `--delete`. `--auto` decides without prompting, but does not allow deletions by itself.
 
 ## Preventing Plex Optimized Versions
 
@@ -67,3 +71,7 @@ If `AUTO_DELETE` is enabled, the file Radarr/Sonarr has on record is kept. If th
 If Radarr/Sonarr returns an error, nothing is removed for that title. If it is enabled but does not answer at startup, the run stops, unless it only does cleanup (`SKIP_OTHER_DUPES`) or `FIND_DUPLICATE_FILEPATHS_ONLY`, which do not use it.
 
 If `AUTO_DELETE` is disabled, the file Radarr/Sonarr has on record is marked with a ⭐ and the "r" option selects it.
+
+## Upgrading
+
+- **Automatic setups stop deleting until you add `--delete`.** Before, `AUTO_DELETE` with `DRY_RUN` off was enough.
