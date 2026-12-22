@@ -179,7 +179,14 @@ def best_copy(parts, tracked_id, rules):
     """
     Find the copy that wins against every other one. Returns (id or None, reason).
     The tracked copy also wins when there is no real difference; any other copy must be better than it.
+    Without a tracked copy (None), the dupefinder score decides when there is no real difference.
     """
+    if tracked_id is None:
+        for i in sorted(parts, key=lambda i: -parts[i]["score"]):
+            found = [compare(parts[i], parts[o], rules) for o in parts if o != i]
+            if all(verdict == "first" for verdict, _ in found):
+                return i, "; ".join(dict.fromkeys(reason for _, reason in found))
+        return None, "no copy is better than all others"
     others = [i for i in parts if i != tracked_id]
     against_tracked = {i: compare(parts[tracked_id], parts[i], rules) for i in others}
     if all(verdict == "first" for verdict, _ in against_tracked.values()):
@@ -214,10 +221,15 @@ def decide_with_arr(parts, client, rules):
     """
     try:
         title, tracked_file = client.lookup(next(iter(parts.values())))
-        if not tracked_file and rules["UNTRACKED_USES_SCORE"]:
+        first = next(iter(parts.values()))
+        # Known, but without a file: the best copy can be imported
+        importable = not tracked_file and rules["IMPORT_KEPT_FILE"] and client.knows(first, title)
+        if not tracked_file and not importable and rules["UNTRACKED_USES_SCORE"]:
             return decide_by_score(parts, rules)
         if not title:
-            return review("title not found in %s" % client.kind)
+            return review(client.why_not_found(first))
+        if not tracked_file and not client.knows(first, title):
+            unknown = client.why_unknown_episode(first, title)
         tracked = mark_tracked(parts, tracked_file)
         for info in parts.values():
             info["rating"] = client.rate(info["file"][0], title,
@@ -229,9 +241,18 @@ def decide_with_arr(parts, client, rules):
     if issue:
         return review(issue)
     if not tracked_file:
-        return review("%s has no file for this title" % client.kind)
+        if not client.knows(first, title):
+            return review(unknown)
+        if not importable:
+            return review("%s knows this title but has no file for it. Turn on IMPORT_KEPT_FILE to import the best copy, "
+                          "or UNTRACKED_USES_SCORE to go by the dupefinder score alone" % client.kind)
+        best, reason = best_copy(parts, None, rules)
+        if not best:
+            return review(reason)
+        return keep_unless_loss(best, "%s has no file yet; %s" % (client.kind, reason + runtime_note(parts, rules)), parts, rules)
     if len(tracked) != 1:
-        return review("the file %s tracks is not among the copies" % client.kind if not tracked
+        return review("%s tracks a file that is not among these copies in Plex: %s" % (
+                          client.kind, os.path.basename(tracked_file["relativePath"])) if not tracked
                       else "more than one copy matches the file %s tracks" % client.kind)
     tracked_id = tracked[0]
     if tracked_file.get("size") != parts[tracked_id]["file_size"]:

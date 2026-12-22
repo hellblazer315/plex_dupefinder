@@ -198,13 +198,16 @@ With `AUTO_DELETE` or `--auto`, the best copy is kept, and the tracked file when
 4. **Source, bitrate within the same codec, and audio channels**, when scores tie or a group is unknown.
 5. **Dupefinder score**, when those three disagree.
 
+Titles are found in Radarr/Sonarr by the TVDB, TMDB or IMDb id that Plex has, or else by the folder Radarr/Sonarr keeps the title in. No id is needed in your folder or file names.
+
 If the best copy is not the tracked one, what happens depends on [`IMPORT_KEPT_FILE`](#importing-the-kept-file-into-radarrsonarr). When it is on, the copy is imported first. When it is off, the title goes to review.
 
-A missing release group counts as unknown, not bad: the `No-RlsGroup` penalty is ignored. Groups in older names such as `[WEBDL-1080p, NTb].mkv` are recovered for scoring. This happens in memory only: no file is renamed, and nothing is changed in Radarr or Sonarr.
+A missing release group counts as unknown, not bad: the `No-RlsGroup` penalty is ignored. Radarr/Sonarr reads the group from the file name, so any naming it understands works. Groups in older names such as `[WEBDL-1080p, NTb].mkv`, which it does not read, are recovered for scoring. This happens in memory only: no file is renamed, and nothing is changed in Radarr or Sonarr.
 
 Nothing is removed, and the title is marked for review, when:
 
-- Radarr/Sonarr returns an error, does not know the title, or tracks a file that is not among the copies
+- Radarr/Sonarr returns an error, does not know the title or episode, or tracks a file that is not among the copies
+- Radarr/Sonarr knows the title but has no file for it, and `IMPORT_KEPT_FILE` is off. When it is on, the best copy is imported
 - the untracked copy looks better, and `IMPORT_KEPT_FILE` is off or Radarr/Sonarr cannot import that copy. Deleting the tracked file could make it download the title again
 - the dupefinder scores are tied when they have to decide, or both custom format scores are negative and disagree with the resolution
 - the folder names carry different IDs or years, such as `{tmdb-259453}` and `{tmdb-3597}`. Plex has probably matched one of them to the wrong title; use Split Apart, then Fix Match
@@ -223,7 +226,7 @@ These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.j
 |---|---|---|
 | `ALWAYS_KEEP_TRACKED` | `false` | Always keep the file Radarr/Sonarr tracks, even if another copy looks better. Copies that may not be interchangeable (different runtimes, episodes or folder IDs, or possibly the same file) still go to review |
 | `IMPORT_KEPT_FILE` | `false` | If another copy than the tracked one is kept, import it into Radarr/Sonarr before the tracked one is deleted. See [Importing the kept file](#importing-the-kept-file-into-radarrsonarr) |
-| `UNTRACKED_USES_SCORE` | `false` | For titles Radarr/Sonarr has no file for, use the dupefinder score instead of review |
+| `UNTRACKED_USES_SCORE` | `false` | For titles Radarr/Sonarr has no file for, use the dupefinder score instead of review. With `IMPORT_KEPT_FILE`, this only applies to titles and episodes Radarr/Sonarr does not know |
 | `REVIEW_BITRATE_RATIO` | `2` | Review if a removed copy has more than this many times the kept bitrate. `0` turns it off |
 | `REVIEW_SURROUND_LOSS` | `true` | Review if surround sound would be removed and stereo kept |
 | `RUNTIME_TOLERANCE_SECONDS`, `RUNTIME_TOLERANCE_PERCENT` | `60`, `7` | Review if runtimes differ by more than the larger of the two. Small differences are often just the credits |

@@ -215,3 +215,41 @@ def test_two_files_with_the_tracked_name(world):
     assert world.live() == [2] and [f["arr_tracked"] for f in world.files] == [True, False]
     world.tracked = NS(file=world.tracked.file, size=7)
     assert world.live() == [] and "more than one copy matches" in world.output
+
+
+@pytest.mark.parametrize("plex, sonarr, found", [
+    (["tvdb://123"], {}, True),
+    (["imdb://tt5", "tmdb://6"], {"imdbId": "tt5", "path": "/data/Elsewhere"}, True),  # no TVDB id in Plex
+    (["tmdb://6"], {"tmdbId": 6, "path": "/data/Elsewhere"}, True),
+    ([], {}, True),  # no ids at all, but the files are in the folder Sonarr has for the show
+    (["tmdb://6"], {"tmdbId": 0}, True),
+    ([], {"path": "/data/Elsewhere"}, False),
+    (["tvdb://9"], {}, False),  # the same folder, but Plex says it is another show
+    (["imdb://tt5", "tmdb://6"], {"imdbId": "tt5", "tmdbId": 7}, False),
+])
+def test_finding_the_show(pair, plex, sonarr, found):
+    pair.show_ids, pair.series = plex, sonarr
+    assert pair.dry() == (RESOLVED if found else REVIEW)
+    if not found:
+        reason = pair.report["titles"][0]["reason"]
+        assert "sonarr does not have this show" in reason
+        assert all(i.split("://")[1] in reason for i in plex)
+
+
+def test_episode_that_sonarr_does_not_have(pair):
+    pair.items[0].parentIndex = 14
+    first = "Plex lists these files as Show season 14 episode 1, but in sonarr there is no season 14 (the last one is 1)"
+    pair.parsed_series = {"id": 6, "title": "Show (2023)"}
+    pair.parsed_episodes = [{"seasonNumber": 1, "episodeNumber": 1, "hasFile": True}]
+    assert pair.dry(rules={"IMPORT_KEPT_FILE": True}) == REVIEW
+    reason = pair.report["titles"][0]["reason"]
+    assert first in reason and "Show (2023) season 1 episode 1, which already has another file" in reason and "leftovers" in reason
+    pair.parsed_episodes[0]["hasFile"] = False
+    pair.dry()
+    assert "has no file yet. If so, move the best copy" in pair.report["titles"][0]["reason"]
+    pair.parsed_episodes = []
+    pair.dry()
+    assert "Refresh the show in sonarr" in pair.report["titles"][0]["reason"]
+    pair.items[0].parentIndex, pair.items[0].index = 1, 12
+    pair.dry()
+    assert "season 1 has no episode 12" in pair.report["titles"][0]["reason"]

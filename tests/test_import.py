@@ -187,7 +187,7 @@ TITLE = {"id": 5, "path": "/data/Show"}
 
 
 def check(client, name, folder="/tv/Show"):
-    client.expect_import({"file": ["%s/%s" % (folder, name)], "file_size": 1}, TITLE, {"id": 3})
+    client.expect_import({"file": ["%s/%s" % (folder, name)], "file_size": 1, "season_number": 1, "episode_number": 1}, TITLE, {"id": 3})
     return len(client.full)
 
 
@@ -232,3 +232,46 @@ def test_preview_and_real_run_check_every_file(swap):
         assert "would import" in swap.output and swap.full_checks == 1
         swap.run("--apply", str(path), "--delete", rules=IMPORT)
         assert swap.full_checks == 2 and swap.deleted == [1]
+
+
+@pytest.fixture
+def no_file(better):
+    """Sonarr knows the episode but has no file for it."""
+    better.tracked = None
+    better.episode_files = {1: 0, 2: 0}
+    return better
+
+
+def test_title_without_a_file_gets_the_best_copy(no_file):
+    assert no_file.dry(rules=IMPORT) == {1: "would_delete", 2: "keep"} and no_file.calls == []
+    reason = no_file.report["titles"][0]["reason"]
+    assert reason.startswith("sonarr has no file yet; higher custom format score (1700 vs 0)") and "would import" in reason
+    assert no_file.live(rules=IMPORT) == [1]
+    assert [c[1] if c[0] == "DELETE" else c[1]["name"] for c in no_file.calls] == ["ManualImport", 1, "RescanSeries"]
+
+
+def test_title_without_a_file_is_a_review_when_imports_are_off(no_file):
+    assert no_file.live() == [] and "Turn on IMPORT_KEPT_FILE" in no_file.output
+
+
+def test_title_without_a_file_does_not_take_over_another_episode(no_file):
+    """The copy also holds episode 2, which has its own file."""
+    no_file.episode_files = {1: 0, 2: 9}
+    assert no_file.live(rules=IMPORT) == [] and "holds an episode that has another file" in no_file.output
+
+
+def test_quick_check_without_a_tracked_file():
+    client = rated("a.mkv", ((1, 1), (1, 2)))
+    check(client, "a.mkv")
+    part = {"file": ["/tv/Show/a.mkv"], "file_size": 1, "season_number": 1, "episode_number": 1}
+    client.expect_import(part, TITLE, None)
+    assert len(client.full) == 2  # both episodes have a file, so the name alone is not enough
+    client._episodes[5] = {(1, 1): None, (1, 2): None}
+    client.expect_import(part, TITLE, None)
+    assert len(client.full) == 2
+
+
+def test_nothing_is_imported_for_an_unknown_show(no_file):
+    no_file.show_ids, no_file.series = ["tvdb://9"], {"path": "/data/Other"}
+    no_file.live(rules=dict(IMPORT, UNTRACKED_USES_SCORE=True))
+    assert all(kind == "DELETE" for kind, _ in no_file.calls)

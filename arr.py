@@ -50,6 +50,11 @@ def episode_span(path):
     return int(match[1]), min(numbers), max(numbers)
 
 
+def folder_name(path):
+    """The last folder of a path, on any system."""
+    return re.split(r"[\\/]", path.rstrip("\\/"))[-1]
+
+
 class ArrClient:
     """Sonarr or Radarr. Any failure raises ArrError, never an empty answer."""
 
@@ -60,6 +65,7 @@ class ArrClient:
         self.api_key = api_key
         self.timeout = timeout
         self._profiles = None
+        self._all = None  # every series or movie, only read when the usual id does not find a title
         self._series = {}
         self._episodes = {}
         self._parsed = {}  # file name -> what Sonarr/Radarr reads from it
@@ -101,10 +107,10 @@ class ArrClient:
         return self._lookup_movie(part_info) if self.kind == "radarr" else self._lookup_episode(part_info)
 
     def _lookup_movie(self, part_info):
-        if not part_info["tmdb_id"]:
-            return None, None
-        movies = [m for m in self.get("movie", tmdbId=part_info["tmdb_id"])
-                  if m.get("tmdbId") == part_info["tmdb_id"]]
+        def by_id(tmdb_id):
+            return [m for m in self.get("movie", tmdbId=tmdb_id) if m.get("tmdbId") == tmdb_id] if tmdb_id else []
+
+        movies = by_id(part_info["tmdb_id"]) or by_id((self._search(part_info) or {}).get("tmdbId"))
         if not movies:
             return None, None
         # The file inside /movie always reports a custom format score of 0; /moviefile is correct.
@@ -120,12 +126,13 @@ class ArrClient:
     def _lookup_episode(self, part_info):
         tvdb_id = part_info["tvdb_id"]
         season, number = part_info["season_number"], part_info["episode_number"]
-        if not tvdb_id or season is None or number is None:
+        if season is None or number is None:
             return None, None
-        if tvdb_id not in self._series:
-            matches = [s for s in self.get("series", tvdbId=tvdb_id) if s.get("tvdbId") == tvdb_id]
-            self._series[tvdb_id] = matches[0] if matches else None
-        series = self._series[tvdb_id]
+        key = tvdb_id or (tuple(sorted((part_info.get("ids") or {}).items())), *part_info["file"])
+        if key not in self._series:
+            matches = [s for s in self.get("series", tvdbId=tvdb_id) if s.get("tvdbId") == tvdb_id] if tvdb_id else []
+            self._series[key] = matches[0] if matches else self._search(part_info)
+        series = self._series[key]
         if not series:
             return None, None
         if series["id"] not in self._episodes:
@@ -134,6 +141,62 @@ class ArrClient:
                 (e["seasonNumber"], e["episodeNumber"]): files.get(e.get("episodeFileId"))
                 for e in self.get("episode", seriesId=series["id"])}
         return series, self._episodes[series["id"]].get((season, number))
+
+    def _search(self, part_info):
+        """
+        Find a title without its usual id: by any other id Plex has, else by the folder Sonarr/Radarr keeps it in.
+        Only when exactly one fits and none of its ids contradicts Plex.
+        """
+        if self._all is None:
+            self._all = self.get("series" if self.kind == "sonarr" else "movie")
+        ids = part_info.get("ids") or {}
+        folders = {f.lower() for path in part_info.get("file", ()) for f in re.split(r"[\\/]", path)[:-1]}
+
+        def known(title):
+            return {site: str(title[site + "Id"]) for site in ("tvdb", "tmdb", "imdb") if title.get(site + "Id")}
+
+        possible = [t for t in self._all if all(ids.get(site, value) == value for site, value in known(t).items())]
+        same_id = [t for t in possible if any(site in ids for site in known(t))]
+        same_folder = [t for t in possible if folder_name(t["path"]).lower() in folders]
+        found = same_id or same_folder
+        return found[0] if len(found) == 1 else None
+
+    def knows(self, part_info, title):
+        """Whether the title found by lookup has this episode, with or without a file."""
+        if not title or self.kind == "radarr":
+            return bool(title)
+        return (part_info["season_number"], part_info["episode_number"]) in self._episodes[title["id"]]
+
+    def why_not_found(self, part_info):
+        """What to tell a person when lookup finds no title."""
+        what = "movie" if self.kind == "radarr" else "show"
+        if self.kind == "sonarr" and None in (part_info["season_number"], part_info["episode_number"]):
+            return "Plex gives no season or episode number for these files, so they cannot be looked up in sonarr"
+        ids = ", ".join("%s %s" % (site.upper(), value) for site, value in sorted((part_info.get("ids") or {}).items()))
+        return ("%s does not have this %s, so it cannot score these copies. Looked for %s, and for a %s in the same folder. "
+                "Add it to %s, or check that Plex matched it to the right %s" % (
+                    self.kind, what, ids or "its ids, but Plex has none", what, self.kind, what))
+
+    def why_unknown_episode(self, part_info, series):
+        """What to tell a person when Sonarr has the show, but not this episode."""
+        season, number = part_info["season_number"], part_info["episode_number"]
+        seasons = {s for s, _ in self._episodes[series["id"]] if s}
+        if season in seasons:
+            has = "season %d has no episode %d" % (season, number)
+        else:
+            has = "there is no season %d%s" % (season, " (the last one is %d)" % max(seasons) if seasons else "")
+        text = "Plex lists these files as %s season %d episode %d, but in sonarr %s, so they cannot be scored or imported" % (
+            series["title"], season, number, has)
+        parsed, matched, _ = self.parse(os.path.basename(part_info["file"][0]))
+        episodes = parsed.get("episodes") or []
+        if matched.get("id") and episodes and (matched["id"] != series["id"] or (
+                episodes[0]["seasonNumber"], episodes[0]["episodeNumber"]) != (season, number)):
+            return "%s. Going by the file name, sonarr says it is %s season %d episode %d%s. %s" % (
+                text, matched.get("title"), episodes[0]["seasonNumber"], episodes[0]["episodeNumber"],
+                ", which already has another file" if episodes[0].get("hasFile") else ", which has no file yet",
+                "If so, these are probably leftovers: check that the other file plays, then delete these yourself"
+                if episodes[0].get("hasFile") else "If so, move the best copy to the folder of that show")
+        return text + ". Refresh the show in sonarr, or check the match in Plex"
 
     def parse(self, name):
         """What Sonarr/Radarr reads from a file name: (whole answer, series or movie, release info)."""
@@ -202,15 +265,20 @@ class ArrClient:
             self._own_path(part_info["file"][0], title["path"])
             parsed, matched, info = self.parse(os.path.basename(part_info["file"][0]))
             quality = ((info.get("quality") or {}).get("quality") or {}).get("name", "Unknown")
-            if matched.get("id") == title["id"] and quality != "Unknown" and self._same_episodes(parsed, title, tracked_file):
+            if matched.get("id") == title["id"] and quality != "Unknown" and self._same_episodes(
+                    part_info, parsed, title, tracked_file):
                 return
         self.import_candidate(part_info, title, tracked_file)
         self._can_import.add(title["id"])
 
-    def _same_episodes(self, parsed, title, tracked_file):
-        """Whether a file name covers all episodes of the tracked file."""
+    def _same_episodes(self, part_info, parsed, title, tracked_file):
+        """Whether a file name covers all episodes of the tracked file. Without one, this episode and none that has a file."""
         if self.kind == "radarr":
             return True
+        if not tracked_file:
+            covered = {(e["seasonNumber"], e["episodeNumber"]) for e in parsed.get("episodes") or []}
+            return ((part_info["season_number"], part_info["episode_number"]) in covered
+                    and not any(self._episodes[title["id"]].get(number) for number in covered))
         needed = {number for number, file in self._episodes[title["id"]].items() if file and file["id"] == tracked_file["id"]}
         return bool(needed) and needed <= {(e["seasonNumber"], e["episodeNumber"]) for e in parsed.get("episodes") or []}
 
@@ -236,9 +304,17 @@ class ArrClient:
             raise ArrError("%s cannot tell the quality of the kept file" % self.kind)
         if self.kind == "sonarr":
             episodes = self.get("episode", seriesId=title["id"])
-            needed = {e["id"] for e in episodes if e.get("episodeFileId") == tracked_file["id"]}
-            if not needed or not needed <= {e["id"] for e in found.get("episodes") or []}:
-                raise ArrError("sonarr does not find all episodes of the tracked file in the kept one")
+            covered = {e["id"] for e in found.get("episodes") or []}
+            if tracked_file:
+                needed = {e["id"] for e in episodes if e.get("episodeFileId") == tracked_file["id"]}
+            else:
+                needed = {e["id"] for e in episodes if (e["seasonNumber"], e["episodeNumber"]) == (
+                    part_info["season_number"], part_info["episode_number"])}
+                if any(e.get("episodeFileId") for e in episodes if e["id"] in covered):
+                    raise ArrError("the kept file also holds an episode that has another file in sonarr")
+            if not needed or not needed <= covered:
+                raise ArrError("sonarr does not find all episodes of the tracked file in the kept one" if tracked_file
+                               else "sonarr takes the kept file for another episode")
         return found
 
     def _known_file(self, title_id, path):
@@ -262,7 +338,7 @@ class ArrClient:
         separator = "\\" if "\\" in title_path and "/" not in title_path else "/"
         title_path = title_path.rstrip(separator)
         folders = re.split(r"[\\/]", plex_path)
-        name = re.split(r"[\\/]", title_path)[-1]
+        name = folder_name(title_path)
         if folders.count(name) != 1:
             raise ArrError("the kept file is not in the folder %r" % name)
         return separator.join([title_path] + folders[folders.index(name) + 1:])

@@ -309,14 +309,22 @@ def get_score(media_info):
 
     return int(score)
 
+def plex_ids(item):
+    """The ids Plex has for a movie or show: {'tvdb': '1', 'tmdb': '2', 'imdb': 'tt3'}."""
+    pairs = (guid.id.split("?")[0].partition("://") for guid in safe_getattr(item, 'guids', default=[]))
+    return {site: value for site, _, value in pairs if site in ('tvdb', 'tmdb', 'imdb') and value}
+
+
 def get_item_metadata(server, item):
     metadata = {
         'media_type': safe_getattr(item, 'type', default=None, label="Media item has no type"),
         'tmdb_id': 0,
-        'tvdb_id': 0
+        'tvdb_id': 0,
+        'ids': {}
     }
 
     if item.type == 'movie':
+        metadata['ids'] = plex_ids(item)
         guids = safe_getattr(item, 'guids', default=[], label="Media item has no guids")
         for guid in guids:
             if guid.id.startswith("tmdb://"):
@@ -331,22 +339,14 @@ def get_item_metadata(server, item):
         metadata['season_number'] = safe_getattr(item, 'parentIndex', default=None)
         metadata['episode_number'] = safe_getattr(item, 'index', default=None)
 
-        if series_key in server.series:
-            metadata['tvdb_id'] = server.series[series_key]
-        else:
+        if series_key not in server.series:
             try:
-                series = server.plex.fetchItem(series_key)
-                for guid in series.guids:
-                    if guid.id.startswith("tvdb://"):
-                        try:
-                            tvdb_id = int(guid.id.replace("tvdb://", "").split("?")[0])
-                            server.series[series_key] = tvdb_id
-                            metadata['tvdb_id'] = tvdb_id
-                            break
-                        except ValueError:
-                            log.warning(f"Failed to extract TVDB ID from series guid: {guid.id}", extra=log_tz)
+                server.series[series_key] = plex_ids(server.plex.fetchItem(series_key))
             except Exception:
-                log.exception("Unable to retrieve series TVDB ID for item: %r", item.title, extra=log_tz)
+                log.exception("Unable to retrieve the ids of the series for item: %r", item.title, extra=log_tz)
+        metadata['ids'] = server.series.get(series_key, {})
+        tvdb_id = metadata['ids'].get('tvdb', '')
+        metadata['tvdb_id'] = int(tvdb_id) if tvdb_id.isdecimal() else 0
 
     return metadata
 
@@ -376,6 +376,7 @@ def get_media_info(item, item_metadata):
         'media_type': 'Unknown',
         'tmdb_id': 0,
         'tvdb_id': 0,
+        'ids': {},
         'series_key': 0,
         'season_number': 0,
         'episode_number': 0
@@ -391,6 +392,7 @@ def get_media_info(item, item_metadata):
     info['video_duration'] = safe_getattr(item, 'duration', default=0, label="Media item has no duration")
     info['audio_codec'] = safe_getattr(item, 'audioCodec', default='Unknown', label="Media item has no audioCodec")
     info['media_type'] = item_metadata.get('media_type', 'Unknown') if item_metadata else 'Unknown'
+    info['ids'] = item_metadata.get('ids', {}) if item_metadata else {}
     if info['media_type'] == 'movie':
         # Extract Movie specific metadata
         info['tmdb_id'] = item_metadata.get('tmdb_id', 0) if item_metadata else 0
@@ -893,8 +895,11 @@ def hand_over_tracking(parts, check, clients, rescans):
         return None
     owner, tracked = client.lookup(next(iter(parts.values())))
     mark_tracked(parts, tracked)
-    if not any(parts[i]['arr_tracked'] for i in check['delete']):
+    if not check['delete'] or (tracked and not any(parts[i]['arr_tracked'] for i in check['delete'])):
         return None
+    if not tracked and not (cfg['SCORING']['CONFLICTS']['IMPORT_KEPT_FILE'] and len(check['keep']) == 1
+                            and client.knows(next(iter(parts.values())), owner)):
+        return None  # no file to replace, and nothing that can be imported
     if not cfg['SCORING']['CONFLICTS']['IMPORT_KEPT_FILE']:
         return "%s tracks this file and may download the title again" % client.kind
     if len(check['keep']) != 1:
