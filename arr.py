@@ -62,6 +62,8 @@ class ArrClient:
         self._profiles = None
         self._series = {}
         self._episodes = {}
+        self._parsed = {}  # file name -> what Sonarr/Radarr reads from it
+        self._can_import = set()  # titles for which an import was checked in full
 
     def get(self, path, **params):
         return self._request(requests.get, path, params=params)
@@ -133,6 +135,15 @@ class ArrClient:
                 for e in self.get("episode", seriesId=series["id"])}
         return series, self._episodes[series["id"]].get((season, number))
 
+    def parse(self, name):
+        """What Sonarr/Radarr reads from a file name: (whole answer, series or movie, release info)."""
+        if name not in self._parsed:
+            self._parsed[name] = self.get("parse", title=name)
+        parsed = self._parsed[name]
+        if self.kind == "sonarr":
+            return parsed, parsed.get("series") or {}, parsed.get("parsedEpisodeInfo") or {}
+        return parsed, parsed.get("movie") or {}, parsed.get("parsedMovieInfo") or {}
+
     def rate(self, filename, title, tracked_file=None):
         """
         Score one file with the title's own custom format scores.
@@ -156,9 +167,7 @@ class ArrClient:
             recovered = None
             if self.rules["RECOVER_BRACKET_GROUPS"]:
                 scoring_name, recovered = recover_group(name, placeholders)
-            parsed = self.get("parse", title=scoring_name)
-            matched = parsed.get("series" if self.kind == "sonarr" else "movie") or {}
-            info = parsed.get("parsedEpisodeInfo" if self.kind == "sonarr" else "parsedMovieInfo") or {}
+            parsed, matched, info = self.parse(scoring_name)
             parsed_group = real_group(info.get("releaseGroup"), placeholders)
             if recovered and (parsed_group or "").lower() != recovered.lower():
                 parsed_group = None
@@ -182,6 +191,28 @@ class ArrClient:
             "quality": quality,
             "scoring_name": scoring_name,
         }
+
+    def expect_import(self, part_info, title, tracked_file):
+        """
+        A quick import_candidate for dry runs of a whole library, where Sonarr/Radarr would have to open
+        every file. The first file of a title is checked in full, which shows that its folder is reachable.
+        For the others the file name is enough, unless it leaves any doubt.
+        """
+        if title["id"] in self._can_import and len(part_info["file"]) == 1:
+            self._own_path(part_info["file"][0], title["path"])
+            parsed, matched, info = self.parse(os.path.basename(part_info["file"][0]))
+            quality = ((info.get("quality") or {}).get("quality") or {}).get("name", "Unknown")
+            if matched.get("id") == title["id"] and quality != "Unknown" and self._same_episodes(parsed, title, tracked_file):
+                return
+        self.import_candidate(part_info, title, tracked_file)
+        self._can_import.add(title["id"])
+
+    def _same_episodes(self, parsed, title, tracked_file):
+        """Whether a file name covers all episodes of the tracked file."""
+        if self.kind == "radarr":
+            return True
+        needed = {number for number, file in self._episodes[title["id"]].items() if file and file["id"] == tracked_file["id"]}
+        return bool(needed) and needed <= {(e["seasonNumber"], e["episodeNumber"]) for e in parsed.get("episodes") or []}
 
     def import_candidate(self, part_info, title, tracked_file):
         """

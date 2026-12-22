@@ -1,4 +1,5 @@
 import csv
+from unittest import mock
 
 import pytest
 from conftest import GOOD, episode, media, movie
@@ -170,3 +171,64 @@ def test_automatic_run_does_not_import_when_the_tracked_file_is_skipped(better):
 def test_automatic_run_without_sonarr_imports_nothing(better):
     better.live(arr=False, rules=IMPORT)
     assert all(kind == "DELETE" for kind, _ in better.calls)
+
+
+def rated(name, episodes=((1, 1),)):
+    client = ArrClient("sonarr", "http://s", "k", {})
+    client._parsed[name] = {"series": {"id": 5}, "parsedEpisodeInfo": {"quality": {"quality": {"name": "WEBDL-1080p"}}},
+                            "episodes": [{"seasonNumber": s, "episodeNumber": e} for s, e in episodes]}
+    client._episodes[5] = {(1, 1): {"id": 3}, (1, 2): {"id": 4}}
+    client.full = []
+    client.import_candidate = lambda part, *_: client.full.append(part["file"][0])
+    return client
+
+
+TITLE = {"id": 5, "path": "/data/Show"}
+
+
+def check(client, name, folder="/tv/Show"):
+    client.expect_import({"file": ["%s/%s" % (folder, name)], "file_size": 1}, TITLE, {"id": 3})
+    return len(client.full)
+
+
+def test_one_full_check_per_title_in_a_dry_run():
+    client = rated("a.mkv")
+    assert [check(client, "a.mkv") for _ in range(3)] == [1, 1, 1]
+
+
+@pytest.mark.parametrize("change", [
+    {"series": {"id": 6}}, {"series": None}, {"parsedEpisodeInfo": None}, {"episodes": []},
+    {"episodes": [{"seasonNumber": 1, "episodeNumber": 2}]}])
+def test_doubt_about_the_name_means_a_full_check(change):
+    client = rated("a.mkv")
+    check(client, "a.mkv")
+    client._parsed["a.mkv"].update(change)
+    assert check(client, "a.mkv") == 2
+
+
+def test_a_failed_full_check_does_not_count():
+    client = rated("a.mkv")
+    client.import_candidate = mock.Mock(side_effect=ArrError("no"))
+    for _ in range(2):
+        with pytest.raises(ArrError):
+            check(client, "a.mkv")
+    assert client.import_candidate.call_count == 2
+
+
+def test_quick_check_still_wants_the_folder_of_the_title():
+    client = rated("a.mkv")
+    check(client, "a.mkv")
+    with pytest.raises(ArrError):
+        check(client, "a.mkv", "/tv/Other")
+
+
+def test_preview_and_real_run_check_every_file(swap):
+    path = swap.dir / "p.csv"
+    swap.dry("--csv", str(path), rules=IMPORT)
+    text = path.read_text(encoding="utf-8-sig").replace(",keep,", ",X,").replace(",would_delete,", ",keep,").replace(",X,", ",delete,")
+    path.write_text(text, encoding="utf-8")
+    with mock.patch.object(ArrClient, "expect_import", side_effect=AssertionError):
+        swap.run("--apply", str(path), rules=IMPORT)
+        assert "would import" in swap.output and swap.full_checks == 1
+        swap.run("--apply", str(path), "--delete", rules=IMPORT)
+        assert swap.full_checks == 2 and swap.deleted == [1]

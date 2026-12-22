@@ -78,7 +78,7 @@ If Radarr/Sonarr is enabled and tracks a file you delete, you get a warning, bec
 
 ### Importing the kept file into Radarr/Sonarr
 
-Set `IMPORT_KEPT_FILE` to `true` under `SCORING` > `CONFLICTS` to have the copy you keep imported first. The other copy is only deleted once Radarr/Sonarr confirms that it tracks the kept one, and the title is rescanned afterwards. If anything is unclear or fails, nothing is deleted. A dry run asks Radarr/Sonarr whether it can import the file, without changing anything, and shows which imports would be made.
+Set `IMPORT_KEPT_FILE` to `true` under `SCORING` > `CONFLICTS` to have the copy you keep imported first. The other copy is only deleted once Radarr/Sonarr confirms that it tracks the kept one, and the title is rescanned afterwards. If anything is unclear or fails, nothing is deleted. A dry run shows which imports would be made, and changes nothing. With `--apply`, Radarr/Sonarr checks every file for this. In other dry runs it checks one file per show or movie in full and judges the rest by name, because it has to open each file. Real runs always check every file.
 
 - This is the only setting that lets the tool change something in Radarr/Sonarr. It is off by default. When it is on, it is used by `--apply`, automatic runs and prompts alike.
 - The kept file must be in the title's own folder. From anywhere else, Radarr/Sonarr would treat it as a new download and delete the tracked file itself.

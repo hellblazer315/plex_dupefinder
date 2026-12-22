@@ -63,6 +63,8 @@ class World:
         self.plex_error = None
         self.calls = []  # every change, in order: ("POST", command) or ("DELETE", media id)
         self.library = "/data/Show"  # the title's folder as Sonarr/Radarr sees it
+        self.full_checks = 0  # times manual import was asked about a file
+        self.parsed_episodes = [{"seasonNumber": 1, "episodeNumber": n} for n in (1, 2)]  # what a file name covers
         self.candidate = {}  # changes to what manual import answers
         self.known = []  # records of files that are not tracked
         self.episode_files = {}  # episode number -> file id, when not the tracked one
@@ -84,8 +86,9 @@ class World:
             group, formats = formats_for(params["title"])
             info = {"releaseGroup": group, "quality": {"quality": {"name": "WEBDL-1080p"}}}
             return Response({"series": {"id": 5}, "movie": {"id": 5}, "parsedEpisodeInfo": info,
-                             "parsedMovieInfo": info, "customFormats": [{"name": f} for f in formats]})
+                             "parsedMovieInfo": info, "episodes": self.parsed_episodes, "customFormats": [{"name": f} for f in formats]})
         if path == "manualimport":
+            self.full_checks += 1
             relative = params["folder"].replace(self.library + "/", "")
             on_disk = [c.parts[0] for i in self.items for c in i.media if c.parts[0].file.endswith("/Show/" + relative)]
             return Response([{"path": params["folder"], "size": p.size, "releaseGroup": None, "indexerFlags": 0,

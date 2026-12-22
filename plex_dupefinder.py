@@ -901,7 +901,8 @@ def hand_over_tracking(parts, check, clients, rescans):
         raise ArrError("more than one copy is marked keep, so it is not clear which one %s should track" % client.kind)
     kept = parts[check['keep'][0]]
     if cfg['RUNTIME']['DRY_RUN']:
-        client.import_candidate(kept, owner, tracked)
+        # The preview of an edited report is the last look before deleting, so there every file is checked in full
+        (client.import_candidate if args.apply else client.expect_import)(kept, owner, tracked)
         return "would import the kept file into %s first" % client.kind
     client.import_file(kept, owner, tracked)
     rescans.add((client, owner['id']))
