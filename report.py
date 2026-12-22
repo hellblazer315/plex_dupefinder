@@ -4,7 +4,7 @@ import json
 import os
 from datetime import datetime, timezone
 
-FIELDS = ["library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
+FIELDS = ["server", "library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
           "file", "size_bytes", "resolution", "width", "height", "video_codec", "bitrate_kbps",
           "audio_codec", "audio_channels", "duration_ms", "arr_tracked", "quality", "release_group",
           "group_source", "custom_format_score", "custom_formats", "scoring_name",
@@ -21,9 +21,10 @@ def _cell(value):
 
 
 class Report:
-    def __init__(self, dry_run, libraries, csv_path=None, json_path=None):
+    def __init__(self, dry_run, libraries, csv_path=None, json_path=None, server=None):
         self.paths = {"csv": csv_path, "json": json_path}
-        self.meta = {"started": self._now(), "dry_run": dry_run, "libraries": list(libraries)}
+        self.server = server
+        self.meta = {"server": server, "started": self._now(), "dry_run": dry_run, "libraries": list(libraries)}
         self.titles = []
 
     @staticmethod
@@ -86,7 +87,8 @@ class Report:
                     writer.writeheader()
                     for title in self.titles:
                         for f in title["files"]:
-                            row = dict({k: v for k, v in title.items() if k != "files"}, **f)
+                            row = dict({"server": self.server}, **{k: v for k, v in title.items() if k != "files"})
+                            row.update(f)
                             writer.writerow({k: _cell(v) for k, v in row.items()})
             written.append(path)
         return written

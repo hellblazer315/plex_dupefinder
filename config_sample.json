@@ -15,7 +15,8 @@
       "TV"
     ],
     "SERVER_URL": "https://plex.your-server.com",
-    "AUTH_TOKEN": ""
+    "AUTH_TOKEN": "",
+    "SERVERS": []
   },
   "SCORING":{
     "VIDEO_HEIGHT_MULTIPLIER": 2,
