@@ -36,7 +36,8 @@ def episode(*copies, key="/library/metadata/1", number=1, title="Pilot"):
 
 
 def movie(*copies, key="/library/metadata/9", title="Film"):
-    return NS(type="movie", title=title, key=key, media=list(copies), guids=[NS(id="tmdb://77")])
+    return NS(type="movie", title=title, key=key, media=list(copies), guids=[NS(id="tmdb://77")],
+              reload=lambda timeout: None)
 
 
 def formats_for(name):
@@ -59,6 +60,12 @@ class World:
         self.items, self.tracked, self.deleted, self.answers = [], None, [], []
         self.fail = {}  # Sonarr/Radarr path -> HTTP status
         self.plex_error = None
+        self.calls = []  # every change, in order: ("POST", command) or ("DELETE", media id)
+        self.library = "/data/Show"  # the title's folder as Sonarr/Radarr sees it
+        self.candidate = {}  # changes to what manual import answers
+        self.known = []  # records of files that are not tracked
+        self.episode_files = {}  # episode number -> file id, when not the tracked one
+        self.obeys = True  # whether an import really switches the tracked file
         self.keep_lock = False
 
     def track(self, copy):
@@ -74,6 +81,15 @@ class World:
             info = {"releaseGroup": group, "quality": {"quality": {"name": "WEBDL-1080p"}}}
             return Response({"series": {"id": 5}, "movie": {"id": 5}, "parsedEpisodeInfo": info,
                              "parsedMovieInfo": info, "customFormats": [{"name": f} for f in formats]})
+        if path == "manualimport":
+            relative = params["folder"].replace(self.library + "/", "")
+            on_disk = [c.parts[0] for i in self.items for c in i.media if c.parts[0].file.endswith("/Show/" + relative)]
+            return Response([{"path": params["folder"], "size": p.size, "releaseGroup": None, "indexerFlags": 0,
+                              "quality": {"quality": {"name": "WEBDL-1080p"}}, "languages": [{"id": 1}],
+                              "series": {"id": 5}, "movie": {"id": 5}, "episodes": [{"id": 101}, {"id": 102}],
+                              "rejections": [{"reason": "Not an upgrade"}], **self.candidate} for p in on_disk[:1]])
+        if path.startswith("command/"):
+            return Response({"id": 7, "status": "completed"})
         files = []
         if self.tracked:
             name = os.path.basename(self.tracked.file)
@@ -84,13 +100,26 @@ class World:
         return Response({
             "system/status": {},
             "qualityprofile": [{"id": 1, "formatItems": [{"name": n, "score": s} for n, s in SCORES.items()]}],
-            "series": [{"id": 5, "tvdbId": 123, "qualityProfileId": 1}],
-            "movie": [{"id": 5, "tmdbId": 77, "qualityProfileId": 1, "hasFile": bool(files)}],
-            "episode": [{"seasonNumber": 1, "episodeNumber": n, "episodeFileId": 3} for n in (1, 2)],
-            "episodefile": files, "moviefile": files,
+            "series": [{"id": 5, "path": self.library, "tvdbId": 123, "qualityProfileId": 1}],
+            "movie": [{"id": 5, "path": self.library, "tmdbId": 77, "qualityProfileId": 1, "hasFile": bool(files),
+                       "movieFileId": 3 if files else 0}],
+            "episode": [{"id": 100 + n, "seasonNumber": 1, "episodeNumber": n, "episodeFileId": self.episode_files.get(n, 3)}
+                        for n in (1, 2)],
+            "episodefile": files + self.known, "moviefile": files + self.known,
         }[path])
 
+    def post(self, url, json=None, headers=None, timeout=None):
+        assert url.endswith("/api/v3/command")
+        self.calls.append(("POST", json))
+        if "command" in self.fail:
+            return Response(None, self.fail["command"])
+        if json["name"] == "ManualImport" and self.obeys:
+            name = os.path.basename(json["files"][0]["path"])
+            self.tracked = next(c.parts[0] for i in self.items for c in i.media if c.parts[0].file.endswith("/" + name))
+        return Response({"id": 7, "status": "queued"}, 201)
+
     def delete(self, url, headers=None, timeout=None):
+        self.calls.append(("DELETE", int(url.rsplit("/", 1)[1])))
         self.deleted.append(int(url.rsplit("/", 1)[1]))
         return Response(None)
 
@@ -142,6 +171,7 @@ class World:
         output = io.StringIO()
         with mock.patch("plexapi.server.PlexServer", self.plex), \
                 mock.patch("requests.get", self.get), mock.patch("requests.delete", self.delete), \
+                mock.patch("requests.post", self.post), \
                 mock.patch("builtins.input", answer), mock.patch("time.sleep"), \
                 mock.patch.object(sys, "argv", [script, *args]), \
                 contextlib.redirect_stdout(output), pytest.raises(SystemExit) as stop:

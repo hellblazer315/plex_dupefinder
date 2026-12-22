@@ -69,6 +69,15 @@ A file with a mistake in it, such as an unknown action or a missing column, is r
 
 If Radarr/Sonarr is enabled and tracks a file you delete, you get a warning, because it may download the title again.
 
+### Importing the kept file into Radarr/Sonarr
+
+Set `IMPORT_KEPT_FILE` to `true` under `SCORING` > `CONFLICTS` to have the copy you keep imported first. The other copy is only deleted once Radarr/Sonarr confirms that it tracks the kept one, and the title is rescanned afterwards. If anything is unclear or fails, nothing is deleted. The preview shows which imports would be made.
+
+- This is the only setting that lets the tool change something in Radarr/Sonarr. It is off by default, and only used by `--apply`.
+- The kept file must be in the title's own folder. From anywhere else, Radarr/Sonarr would treat it as a new download and delete the tracked file itself.
+- Exactly one copy of the title must be marked `keep`.
+- Your choice wins, even if Radarr/Sonarr does not see the kept file as an upgrade. If the title is monitored, it may still replace the file later with one it prefers.
+
 With several servers, each server only gets the rows with its name in the `server` column.
 
 ## Several Plex Servers
@@ -169,6 +178,7 @@ These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.j
 | Setting | Default | Meaning |
 |---|---|---|
 | `ALWAYS_KEEP_TRACKED` | `false` | Always keep the file Radarr/Sonarr tracks, even if another copy looks better. Copies that may not be interchangeable (different runtimes, episodes or folder IDs, or possibly the same file) still go to review |
+| `IMPORT_KEPT_FILE` | `false` | With `--apply`: import the kept file into Radarr/Sonarr before the tracked one is deleted. See [Applying an Edited Report](#applying-an-edited-report) |
 | `UNTRACKED_USES_SCORE` | `false` | For titles Radarr/Sonarr has no file for, use the dupefinder score instead of review |
 | `REVIEW_BITRATE_RATIO` | `2` | Review if a removed copy has more than this many times the kept bitrate. `0` turns it off |
 | `REVIEW_SURROUND_LOSS` | `true` | Review if surround sound would be removed and stereo kept |

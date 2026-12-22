@@ -1,0 +1,128 @@
+import csv
+
+import pytest
+from conftest import GOOD, episode, media, movie
+
+from arr import ArrClient, ArrError
+
+OLD = "Show S01E01 [WEBDL-1080p, FLUX].mkv"
+IMPORT = {"IMPORT_KEPT_FILE": True}
+
+
+@pytest.fixture
+def swap(world):
+    """Sonarr tracks copy 1. The person keeps copy 2 instead."""
+    first, second = media(1, GOOD), media(2, OLD)
+    world.items = [episode(first, second)]
+    world.track(first)
+    return world
+
+
+def apply(world, *args, kind=episode, rules=IMPORT, marks=("delete", "keep", "keep"), **kwargs):
+    path = world.dir / "plan.csv"
+    world.run("--auto", "--csv", str(path), arr=False)
+    with open(path, encoding="utf-8-sig", newline="") as fp:
+        rows = list(csv.DictReader(fp))
+    for row in rows:
+        row["action"] = marks[int(row["plex_media_id"]) - 1]
+    with open(path, "w", encoding="utf-8", newline="") as fp:
+        writer = csv.DictWriter(fp, list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    world.calls = []
+    world.run("--apply", str(path), *args, rules=rules, **kwargs)
+    return [c[1] if c[0] == "DELETE" else c[1]["name"] for c in world.calls]
+
+
+def test_import_then_delete_then_rescan(swap):
+    assert apply(swap, "--delete") == ["ManualImport", 1, "RescanSeries"]
+    command = swap.calls[0][1]
+    assert command["importMode"] == "copy" and command["files"] == [{
+        "path": "/data/Show/Season 01/" + OLD, "seriesId": 5, "episodeIds": [101, 102], "releaseGroup": "FLUX",
+        "quality": {"quality": {"name": "WEBDL-1080p"}}, "languages": [{"id": 1}], "indexerFlags": 0}]
+    assert {f["plex_media_id"]: f["arr_tracked"] for f in swap.files} == {1: False, 2: True}
+
+
+def test_radarr(world):
+    first, second = media(1, "Film a.mkv", folder="."), media(2, "Film b.mkv", folder=".")
+    for copy in (first, second):
+        copy.parts[0].file = copy.parts[0].file.replace("/./", "/")
+    world.items = [movie(first, second)]
+    world.track(first)
+    assert apply(world, "--delete") == ["ManualImport", 1, "RescanMovie"]
+    assert world.calls[0][1]["files"][0]["movieId"] == 5 and world.calls[2][1]["movieId"] == 5
+
+
+def test_preview_changes_nothing(swap):
+    assert apply(swap) == [] and "would import the kept file into sonarr first" in swap.output
+    swap.candidate = {"size": 1}
+    assert apply(swap) == [] and "Not applied: sonarr does not see the kept file" in swap.output
+
+
+def test_off_by_default(swap):
+    assert apply(swap, "--delete", rules={}) == [1] and "may download the title again" in swap.output
+
+
+def test_not_used_without_sonarr(swap):
+    assert apply(swap, "--delete", arr=False) == [1]
+
+
+def test_nothing_to_import_when_the_tracked_file_stays(swap):
+    assert apply(swap, "--delete", marks=("keep", "delete")) == [2]
+
+
+@pytest.mark.parametrize("candidate, reason", [
+    ({"size": 1}, "does not see the kept file"),
+    ({"series": {"id": 6}}, "another title"),
+    ({"series": None}, "another title"),
+    ({"quality": {"quality": {"name": "Unknown"}}}, "cannot tell the quality"),
+    ({"episodes": [{"id": 101}]}, "all episodes"),
+])
+def test_doubtful_imports_are_not_made(swap, candidate, reason):
+    swap.candidate = candidate
+    assert apply(swap, "--delete") == [] and reason in swap.output
+
+
+@pytest.mark.parametrize("name, imported", [(OLD, True), ("Show S01E02 [WEBDL-1080p, FLUX].mkv", False)])
+def test_file_that_sonarr_already_has_a_record_of(swap, name, imported):
+    """Manual import then answers without quality, series or episodes."""
+    path = "/data/Show/Season 01/" + name
+    swap.items[0].media[1].parts[0].file = "/tv/Show/Season 01/" + name
+    swap.candidate = {"quality": None, "series": None, "episodes": None}
+    swap.known = [{"id": 4, "path": path, "relativePath": "Season 01/" + name, "languages": [{"id": 1}],
+                   "quality": {"quality": {"name": "WEBDL-1080p"}}, "releaseGroup": "FLUX"}]
+    swap.episode_files = {2: 0}
+    calls = apply(swap, "--delete")
+    assert calls == (["ManualImport", 1, "RescanSeries"] if imported else [])
+    if imported:
+        assert swap.calls[0][1]["files"][0]["episodeIds"] == [101]
+
+
+def test_failed_import_deletes_nothing(swap):
+    swap.fail = {"command": 500}
+    assert 1 not in apply(swap, "--delete") and "Not applied: sonarr returned HTTP 500" in swap.output
+
+
+def test_import_without_effect_deletes_nothing(swap):
+    swap.obeys = False
+    assert apply(swap, "--delete") == ["ManualImport"] and "did not switch" in swap.output
+
+
+def test_two_kept_copies(swap):
+    swap.items[0].media.append(media(3, "Show S01E01 other.mkv"))
+    assert apply(swap, "--delete") == [] and "more than one copy is marked keep" in swap.output
+
+
+@pytest.mark.parametrize("plex, folder, expected", [
+    ("/storage/TV/Show/Season 01/a.mkv", "/data/Show", "/data/Show/Season 01/a.mkv"),
+    ("/storage/TV/Show/Season 01/a.mkv", "/data/Show/", "/data/Show/Season 01/a.mkv"),
+    ("/storage/TV/Show/a.mkv", "D:\\TV\\Show", "D:\\TV\\Show\\a.mkv"),
+    ("/storage/TV/Other/a.mkv", "/data/Show", None),  # would count as a new download
+    ("/storage/Show/Show/a.mkv", "/data/Show", None),  # not clear which folder is meant
+])
+def test_path_in_sonarr(plex, folder, expected):
+    if expected:
+        assert ArrClient._own_path(plex, folder) == expected
+    else:
+        with pytest.raises(ArrError):
+            ArrClient._own_path(plex, folder)

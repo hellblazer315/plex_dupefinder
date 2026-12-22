@@ -1,16 +1,18 @@
-"""Read-only Sonarr/Radarr access and in-memory release scoring.
+"""Sonarr/Radarr access and in-memory release scoring.
 
-Only GET requests are made. Names are adjusted in memory for scoring; nothing is
-renamed on disk or changed in Sonarr/Radarr.
+Names are adjusted in memory for scoring; nothing is renamed on disk. Only GET requests are
+made, except by import_file and rescan, which need IMPORT_KEPT_FILE and a real run.
 """
 import os
 import re
+import time
 
 import requests
 
 QUALITY_TOKEN = re.compile(r"(\d{3,4}p|web|hdtv|sdtv|blu-?ray|dvd|remux|raw-hd)", re.I)
 OLD_STYLE_GROUP = re.compile(
     r"^(?P<base>.*?)[\s-]*\[(?P<quality>[^\[\],]+),\s*(?P<group>[A-Za-z0-9][\w.\-]*)\](?P<ext>\.\w+)$")
+EPISODES = re.compile(r"s(\d{1,3})((?:[ ._-]*e\d{1,4})+(?:-\d{1,4}(?!\d|p))?)", re.I)
 # Tags that can sit where a release group would
 NOT_A_GROUP = re.compile(r"^(proper|repack|remux|multi|\d+|\d+p|[xh]\.?26[45]|hevc|av1|aac|e?ac3|dts|flac|truehd|atmos|hdr\d*)$", re.I)
 
@@ -39,6 +41,15 @@ def recover_group(filename, placeholders=()):
     return filename, None
 
 
+def episode_span(path):
+    """Episodes named in a file, e.g. S01E01-E03 -> (1, 1, 3)."""
+    match = EPISODES.search(os.path.basename(path))
+    if not match:
+        return None
+    numbers = [int(n) for n in re.findall(r"\d+", match[2])]
+    return int(match[1]), min(numbers), max(numbers)
+
+
 class ArrClient:
     """Sonarr or Radarr. Any failure raises ArrError, never an empty answer."""
 
@@ -53,12 +64,18 @@ class ArrClient:
         self._episodes = {}
 
     def get(self, path, **params):
+        return self._request(requests.get, path, params=params)
+
+    def _command(self, name, **body):
+        return self._request(requests.post, "command", json=dict(body, name=name))
+
+    def _request(self, method, path, **kwargs):
         try:
-            response = requests.get("%s/api/v3/%s" % (self.url, path), params=params,
-                                    headers={"X-Api-Key": self.api_key}, timeout=self.timeout)
+            response = method("%s/api/v3/%s" % (self.url, path),
+                              headers={"X-Api-Key": self.api_key}, timeout=self.timeout, **kwargs)
         except requests.RequestException as e:
             raise ArrError("%s is unreachable (%s)" % (self.kind, type(e).__name__)) from e
-        if response.status_code != 200:
+        if response.status_code not in (200, 201):
             raise ArrError("%s returned HTTP %d for %s" % (self.kind, response.status_code, path))
         try:
             return response.json()
@@ -165,3 +182,86 @@ class ArrClient:
             "quality": quality,
             "scoring_name": scoring_name,
         }
+
+    def import_candidate(self, part_info, title, tracked_file):
+        """
+        What Sonarr/Radarr makes of a file that should become the tracked one. Changes nothing.
+        Raises ArrError unless the file is in the title's own folder: from anywhere else it would
+        be imported as a new download, which moves it and deletes the tracked file.
+        """
+        if len(part_info["file"]) != 1:
+            raise ArrError("%s cannot import a file in several parts" % self.kind)
+        path = self._own_path(part_info["file"][0], title["path"])
+        found = [f for f in self.get("manualimport", folder=path, filterExistingFiles="false") if f.get("path") == path]
+        if len(found) != 1 or found[0].get("size") != part_info["file_size"]:
+            raise ArrError("%s does not see the kept file in the folder of this title" % self.kind)
+        found = found[0]
+        if not found.get("quality"):  # it has a record already, just not as the tracked file
+            found = self._known_file(title["id"], path)
+        owner = found.get("series" if self.kind == "sonarr" else "movie") or {}
+        if owner.get("id") != title["id"]:
+            raise ArrError("%s takes the kept file for another title" % self.kind)
+        if ((found.get("quality") or {}).get("quality") or {}).get("name", "Unknown") == "Unknown":
+            raise ArrError("%s cannot tell the quality of the kept file" % self.kind)
+        if self.kind == "sonarr":
+            episodes = self.get("episode", seriesId=title["id"])
+            needed = {e["id"] for e in episodes if e.get("episodeFileId") == tracked_file["id"]}
+            if not needed or not needed <= {e["id"] for e in found.get("episodes") or []}:
+                raise ArrError("sonarr does not find all episodes of the tracked file in the kept one")
+        return found
+
+    def _known_file(self, title_id, path):
+        """The same answer from the record Sonarr/Radarr already has of a file."""
+        if self.kind == "sonarr":
+            records, owner = self.get("episodefile", seriesId=title_id), "series"
+        else:
+            records, owner = self.get("moviefile", movieId=title_id), "movie"
+        record = next((r for r in records if r.get("path") == path), None)
+        if not record:
+            return {"path": path}
+        span = episode_span(path)
+        return dict(record, **{owner: {"id": title_id}}, episodes=[
+            {"id": e["id"]} for e in self.get("episode", seriesId=title_id)
+            if span and e["seasonNumber"] == span[0] and span[1] <= e["episodeNumber"] <= span[2]
+        ] if self.kind == "sonarr" else [])
+
+    @staticmethod
+    def _own_path(plex_path, title_path):
+        """The path as Sonarr/Radarr sees it, which can have another root than in Plex."""
+        separator = "\\" if "\\" in title_path and "/" not in title_path else "/"
+        title_path = title_path.rstrip(separator)
+        folders = re.split(r"[\\/]", plex_path)
+        name = re.split(r"[\\/]", title_path)[-1]
+        if folders.count(name) != 1:
+            raise ArrError("the kept file is not in the folder %r" % name)
+        return separator.join([title_path] + folders[folders.index(name) + 1:])
+
+    def import_file(self, part_info, title, tracked_file, wait=120):
+        """Make this the tracked file, and return only once that is confirmed."""
+        found = self.import_candidate(part_info, title, tracked_file)
+        name = os.path.basename(found["path"])
+        file = {k: found[k] for k in ("path", "quality", "languages", "indexerFlags", "releaseType") if k in found}
+        group = found.get("releaseGroup")
+        if not group and self.rules["RECOVER_BRACKET_GROUPS"]:
+            group = recover_group(name, self.rules["PLACEHOLDER_GROUPS"])[1]
+        file["releaseGroup"] = group or ""
+        if self.kind == "sonarr":
+            file.update(seriesId=title["id"], episodeIds=[e["id"] for e in found["episodes"]])
+        else:
+            file["movieId"] = title["id"]
+        command = self._command("ManualImport", importMode="copy", files=[file])
+        deadline = time.monotonic() + wait
+        while command.get("status") in ("queued", "started") and time.monotonic() < deadline:
+            time.sleep(1)
+            command = self.get("command/%d" % command["id"])
+        self._episodes.pop(title["id"], None)
+        tracked = self.lookup(part_info)[1]
+        if not tracked or os.path.basename(tracked["relativePath"]) != name or tracked.get("size") != part_info["file_size"]:
+            raise ArrError("%s did not switch to the kept file (import %s)" % (self.kind, command.get("status")))
+
+    def rescan(self, title_id):
+        """Let Sonarr/Radarr drop files that are gone."""
+        if self.kind == "sonarr":
+            self._command("RescanSeries", seriesId=title_id)
+        else:
+            self._command("RescanMovie", movieId=title_id)
