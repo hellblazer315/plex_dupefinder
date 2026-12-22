@@ -1,6 +1,6 @@
 {
   "RUNTIME":{
-    "DRY_RUN":false,
+    "DRY_RUN":true,
     "AUTO_DELETE": false,
     "FIND_DUPLICATE_FILEPATHS_ONLY": false,
     "SKIP_OTHER_DUPES": false,

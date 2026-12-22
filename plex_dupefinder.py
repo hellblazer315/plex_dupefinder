@@ -426,11 +426,11 @@ def write_decision(title=None, keeping=None, removed=None):
     """
     lines = []
     if title:
-        lines.append('\nTitle    : %s\n' % title)
+        lines.append('\nTitle    : %s%s\n' % (title, ' (DRY RUN)' if cfg['RUNTIME']['DRY_RUN'] else ''))
     if keeping:
         lines.append('\tKeeping (%d): %r\n' % (keeping.get('score', 0), keeping))
     if removed:
-        lines.append('\tRemoving (%d): %r\n' % (removed.get('score', 0), removed))
+        lines.append('\t%s (%d): %r\n' % ('Would remove' if cfg['RUNTIME']['DRY_RUN'] else 'Removing', removed.get('score', 0), removed))
 
     with open(decision_filename, 'a') as fp:
         fp.writelines(lines)
@@ -687,11 +687,17 @@ if __name__ == "__main__":
     # Add arguments
     parser.add_argument('--dry-run', action='store_true', help='Simulate deletions without making actual changes. Temporarily sets DRY_RUN.')
     parser.add_argument('--skip-other-dupes', action='store_true', help='Skip interactive or automatic deletion logic for other dupes. Temporarily sets SKIP_OTHER_DUPES')
+    parser.add_argument('--delete', action='store_true', help='Really delete files. Also needs DRY_RUN set to false in config.json. Without this option every run is a dry run.')
+    parser.add_argument('--auto', action='store_true', help='Decide without prompting. Temporarily sets AUTO_DELETE; does not allow deletions by itself.')
     # Parse the arguments
     args = parser.parse_args()
     # Override config values if arguments passed
-    if args.dry_run:
+    if args.delete and not args.dry_run and cfg['RUNTIME']['DRY_RUN']:
+        print("--delete ignored: DRY_RUN is true in config.json")
+    if args.dry_run or not args.delete:
         cfg['RUNTIME']['DRY_RUN'] = True
+    if args.auto:
+        cfg['RUNTIME']['AUTO_DELETE'] = True
     if args.skip_other_dupes:
         cfg['RUNTIME']['SKIP_OTHER_DUPES'] = True
 
@@ -872,7 +878,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\n⛔️ Process interrupted by user.")
     except EOFError:
-        print("\n⛔️ No input available. Set AUTO_DELETE to run without prompts.")
+        print("\n⛔️ No input available. Use --auto to run without prompts.")
     finally:
         # Print/log final stats
         would = "Would delete" if cfg['RUNTIME']['DRY_RUN'] else "Deleted"
