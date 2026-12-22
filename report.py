@@ -6,7 +6,9 @@ from datetime import datetime, timezone
 
 FIELDS = ["library", "title", "media_type", "outcome", "reason", "action", "recommended_keep",
           "file", "size_bytes", "resolution", "width", "height", "video_codec", "bitrate_kbps",
-          "audio_codec", "audio_channels", "duration_ms", "arr_tracked", "dupefinder_score", "plex_media_id", "plex_key"]
+          "audio_codec", "audio_channels", "duration_ms", "arr_tracked", "quality", "release_group",
+          "group_source", "custom_format_score", "custom_formats", "scoring_name",
+          "dupefinder_score", "plex_media_id", "plex_key"]
 
 
 def _cell(value):
@@ -32,6 +34,7 @@ class Report:
         """actions: {media_id: keep | would_delete | deleted | delete_failed | review | skipped}"""
         files = []
         for media_id, info in parts.items():
+            rating = info.get("rating") or {}
             files.append({
                 "action": actions.get(media_id, outcome),
                 "recommended_keep": media_id == recommended,
@@ -43,9 +46,15 @@ class Report:
                 "video_codec": info["video_codec"],
                 "bitrate_kbps": info["video_bitrate"],
                 "audio_codec": info["audio_codec"],
-                "audio_channels": info["audio_channels"],
+                "audio_channels": info["main_audio_channels"],
                 "duration_ms": info["video_duration"],
                 "arr_tracked": info.get("arr_tracked"),
+                "quality": rating.get("quality"),
+                "release_group": rating.get("group"),
+                "group_source": rating.get("group_source"),
+                "custom_format_score": rating.get("custom_format_score"),
+                "custom_formats": rating.get("custom_formats", []),
+                "scoring_name": rating.get("scoring_name"),
                 "dupefinder_score": info.get("score"),
                 "plex_media_id": media_id,
                 "plex_key": info["show_key"],

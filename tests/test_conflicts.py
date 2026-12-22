@@ -1,0 +1,134 @@
+import json
+import runpy
+import sys
+from unittest import mock
+
+import pytest
+from conftest import GOOD, PLAIN, episode, media
+
+from arr import recover_group
+from conflicts import episode_span, resolution_tier
+
+REVIEW = {1: "review", 2: "review"}
+RESOLVED = {1: "keep", 2: "would_delete"}
+
+
+def tracked_and(world, other, **tracked):
+    """Copy 1 is tracked, copy 2 is not."""
+    first = media(1, **{"name": PLAIN, **tracked})
+    world.items = [episode(first, media(2, **other))]
+    world.track(first)
+    return world
+
+
+def test_score_and_group_are_reported(pair):
+    pair.dry()
+    assert (pair.files[0]["release_group"], pair.files[0]["custom_format_score"]) == ("NTb", 1700)
+
+
+def test_old_style_group_is_recovered(world):
+    tracked_and(world, {"name": PLAIN}, name="Show S01E01 [WEBDL-1080p, FLUX].mkv")
+    assert world.dry() == RESOLVED
+    first = world.files[0]
+    assert (first["release_group"], first["group_source"], first["custom_format_score"]) == ("FLUX", "filename", 1700)
+
+
+def test_unknown_group_is_not_penalised(world):
+    """An old file without a group must not lose to a tracked one with half the bitrate."""
+    tracked_and(world, {"name": "Show S01E01 [WEBDL-1080p].mkv", "bitrate": 8000}, bitrate=3000)
+    assert world.live() == [] and world.actions == REVIEW
+    assert "looks better" in world.output
+    assert [f["recommended_keep"] for f in world.files] == [False, True]
+
+
+def test_untracked_better_score_goes_to_review(world):
+    assert tracked_and(world, {"name": GOOD}).dry() == REVIEW
+
+
+def test_known_bad_group_stays_bad(world):
+    assert tracked_and(world, {"name": "Show S01E01 [WEBDL-1080p, RARBG].mkv"}).dry() == RESOLVED
+
+
+@pytest.mark.parametrize("change, reason", [
+    ({"duration": 3000000}, "runtimes differ"),
+    ({"duration": None}, "runtime unknown"),
+    ({"name": "Show S01E01-E02 [WEBDL-1080p]-EDITH.mkv"}, "different episodes"),
+    ({"name": GOOD, "folder": "Alias"}, "same name and size"),
+])
+@pytest.mark.parametrize("arr", [True, False])
+def test_unsafe_pairs_go_to_review(world, change, reason, arr):
+    tracked_and(world, {"name": PLAIN, **change}, name=GOOD)
+    assert world.live(arr=arr) == [] and reason in world.output
+
+
+@pytest.mark.parametrize("better, rule, reason", [
+    ({"bitrate": 11000}, {"REVIEW_BITRATE_RATIO": 0}, "bitrate"),
+    ({"channels": 6}, {"REVIEW_SURROUND_LOSS": False}, "surround")])
+def test_winner_that_loses_quality_goes_to_review(world, better, rule, reason):
+    tracked_and(world, {"name": PLAIN, "channels": 2, **better}, name=GOOD, channels=2)
+    assert world.dry() == REVIEW and reason in world.output
+    assert world.dry(rules=rule) == RESOLVED
+
+
+def test_untracked_titles_can_use_the_score(pair):
+    pair.tracked = None
+    assert pair.dry() == REVIEW and "has no file" in pair.output
+    assert pair.dry(rules={"UNTRACKED_USES_SCORE": True}) == RESOLVED
+    pair.fail = {"episodefile": 500}  # an error is still never a reason to fall back
+    assert pair.dry(rules={"UNTRACKED_USES_SCORE": True}) == REVIEW
+
+
+def test_always_keep_tracked(world):
+    plain, good = media(1, PLAIN, bitrate=2000), media(2, GOOD, bitrate=9000)
+    world.items = [episode(plain, good)]
+    world.track(plain)
+    assert world.live() == []
+    assert world.live(rules={"ALWAYS_KEEP_TRACKED": True}) == [2]
+    good.duration *= 2  # may be something else, so still a review
+    assert world.live(rules={"ALWAYS_KEEP_TRACKED": True}) == []
+
+
+def test_unknown_group_format_name_is_configurable(world):
+    tracked_and(world, {"name": "Show S01E01 [WEBDL-1080p].mkv"})
+    world.dry(rules={"UNKNOWN_GROUP_FORMATS": []})
+    assert world.files[1]["custom_format_score"] == -10000
+
+
+def test_old_config_gets_new_settings_once(pair):
+    pair.run()
+    path = pair.dir / "config.json"
+    old = json.loads(path.read_text())
+    del old["SCORING"]["CONFLICTS"]["SOURCE_RANKS"]
+    old["SCORING"]["CONFLICTS"]["PLACEHOLDER_GROUPS"] = []
+    path.write_text(json.dumps(old))
+    with mock.patch.object(sys, "argv", [str(pair.dir / "plex_dupefinder.py")]), pytest.raises(SystemExit):
+        runpy.run_path(str(pair.dir / "config.py"))
+    new = json.loads(path.read_text())["SCORING"]["CONFLICTS"]
+    assert new["SOURCE_RANKS"]["remux"] == 5 and new["PLACEHOLDER_GROUPS"] == []
+
+
+@pytest.mark.parametrize("name, group", [
+    ("Bluey (2018) S03E46 - Slide [WEBDL-1080p, NTb].mkv", "NTb"),
+    ("Show S01E01 [WEBDL-1080p, MiXED].mkv", None),
+    ("65 (2023) - [Bluray-1080p, WiKi].mkv", "WiKi"),
+    ("Show S01E01 [WEBDL-1080p, Sonarr].mkv", None),
+    ("Show S01E01 [WEBDL-1080p, x264].mkv", None),
+    ("Show S01E01 [one, two].mkv", None),
+    ("101 Dalmatians (1996).mkv", None)])
+def test_recover_group(name, group):
+    scoring_name, found = recover_group(name, ["Sonarr", "mixed"])
+    assert found == group
+    assert scoring_name.endswith("]-%s.mkv" % group) if group else scoring_name == name
+
+
+@pytest.mark.parametrize("name, span", [
+    ("Show S01E01 x.mkv", (1, 1, 1)), ("Show S06E01-E04 - x.mkv", (6, 1, 4)), ("Show S01E01E02.mkv", (1, 1, 2)),
+    ("Show S01E01-02.mkv", (1, 1, 2)), ("Show S01E01-1080p.mkv", (1, 1, 1)), ("Show 2020-01-02.mkv", None)])
+def test_episode_span(name, span):
+    assert episode_span(name) == span
+
+
+@pytest.mark.parametrize("w, h, tier", [(1920, 804, 1080), (1440, 1080, 1080), (1280, 542, 720), (3840, 1600, 2160),
+                                        (640, 480, 480), (0, 0, None)])
+def test_resolution_tier(w, h, tier):
+    assert resolution_tier({"video_width": w, "video_height": h}) == tier

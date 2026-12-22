@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 GB = 1024 ** 3
+SCORES = {"No-RlsGroup": -10000, "LQ": -10000, "WEB Tier 01": 1700}
+GROUP_FORMATS = {"NTb": ["WEB Tier 01"], "FLUX": ["WEB Tier 01"], "RARBG": ["LQ"]}
 GOOD, PLAIN = "Show S01E01 [WEBDL-1080p]-NTb.mkv", "Show S01E01 [WEBDL-1080p]-EDITH.mkv"
 
 
@@ -35,6 +37,12 @@ def episode(*copies, key="/library/metadata/1", number=1, title="Pilot"):
 
 def movie(*copies, key="/library/metadata/9", title="Film"):
     return NS(type="movie", title=title, key=key, media=list(copies), guids=[NS(id="tmdb://77")])
+
+
+def formats_for(name):
+    stem = name.rsplit(".", 1)[0]
+    group = stem.rsplit("-", 1)[1] if "]-" in stem else None
+    return group, GROUP_FORMATS.get(group, []) if group else ["No-RlsGroup"]
 
 
 class Response:
@@ -60,14 +68,23 @@ class World:
         path = url.split("/api/v3/")[1]
         if path in self.fail:
             return Response(None, self.fail[path])
+        if path == "parse":
+            group, formats = formats_for(params["title"])
+            info = {"releaseGroup": group, "quality": {"quality": {"name": "WEBDL-1080p"}}}
+            return Response({"series": {"id": 5}, "movie": {"id": 5}, "parsedEpisodeInfo": info,
+                             "parsedMovieInfo": info, "customFormats": [{"name": f} for f in formats]})
         files = []
         if self.tracked:
             name = os.path.basename(self.tracked.file)
-            files = [{"id": 3, "relativePath": "Season 01/" + name}]
+            group, formats = formats_for(name)
+            files = [{"id": 3, "relativePath": "Season 01/" + name, "size": self.tracked.size, "releaseGroup": group,
+                      "customFormats": [{"name": f} for f in formats],
+                      "quality": {"quality": {"name": "WEBDL-1080p"}}}]
         return Response({
             "system/status": {},
-            "series": [{"id": 5, "tvdbId": 123}],
-            "movie": [{"id": 5, "tmdbId": 77, "hasFile": bool(files)}],
+            "qualityprofile": [{"id": 1, "formatItems": [{"name": n, "score": s} for n, s in SCORES.items()]}],
+            "series": [{"id": 5, "tvdbId": 123, "qualityProfileId": 1}],
+            "movie": [{"id": 5, "tmdbId": 77, "qualityProfileId": 1, "hasFile": bool(files)}],
             "episode": [{"seasonNumber": 1, "episodeNumber": n, "episodeFileId": 3} for n in (1, 2)],
             "episodefile": files, "moviefile": files,
         }[path])
@@ -94,12 +111,13 @@ class World:
         self.run("--dry-run", *args, **kwargs)
         return self.actions
 
-    def run(self, *args, arr=True, runtime=None, **config):
+    def run(self, *args, arr=True, runtime=None, rules=None, **config):
         cfg = json.loads((ROOT / "config_sample.json").read_text())
         cfg["RUNTIME"].update({"AUTO_DELETE": True, "DRY_RUN": False}, **(runtime or {}))
         cfg["PLEX"].update(LIBRARIES=["Lib"], SERVER_URL="http://plex", AUTH_TOKEN="SECRET")
         for kind in ("SONARR", "RADARR"):
             cfg["SCORING"][kind]["enabled"] = arr
+        cfg["SCORING"]["CONFLICTS"].update(rules or {})
         cfg.update(config)
         for name in ("plex_dupefinder.py", "config.py"):
             shutil.copy(ROOT / name, self.dir)

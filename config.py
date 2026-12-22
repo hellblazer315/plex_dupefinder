@@ -42,6 +42,19 @@ base_config = {
             'url': "http://localhost:7878",
             'api_key': "abc123"
         },
+        'CONFLICTS': {  # How copies are compared, and what is left for review
+            'ALWAYS_KEEP_TRACKED': False,  # Keep the file Radarr/Sonarr tracks even if another copy looks better
+            'UNTRACKED_USES_SCORE': False,  # Titles Radarr/Sonarr has no file for: use the dupefinder score instead of review
+            'REVIEW_BITRATE_RATIO': 2,  # Review if a removed copy has more than this many times the kept bitrate (0 = off)
+            'REVIEW_SURROUND_LOSS': True,  # Review if surround sound would be removed and stereo kept
+            'RUNTIME_TOLERANCE_SECONDS': 60,  # Review if runtimes differ by more than the larger of these two
+            'RUNTIME_TOLERANCE_PERCENT': 3,
+            'BITRATE_MARGIN_PERCENT': 25,  # Smaller bitrate differences count as a tie
+            'SOURCE_RANKS': {'remux': 5, 'bluray': 4, 'web': 3, 'hdtv': 2, 'dvd': 1, 'sdtv': 1},  # Higher is better
+            'UNKNOWN_GROUP_FORMATS': ['No-RlsGroup'],  # Custom formats that only mean "no release group found"
+            'PLACEHOLDER_GROUPS': ['Sonarr', 'Radarr', 'MIXED', 'Unknown', 'NoGrp', 'NoGroup'],  # Not real release groups
+            'RECOVER_BRACKET_GROUPS': True  # Read the group from names like 'Show S01E01 [WEBDL-1080p, GROUP].mkv'
+        },
         'SONARR': {  # Optionally, use Sonarr to determine which file to keep
             'enabled': False,
             'url': "http://localhost:8989",
@@ -191,13 +204,7 @@ def upgrade_settings(defaults, currents):
                     did_upgrade, merged[k] = inner_upgrade(default[k], current[k], key=k)
                     sub_upgraded = did_upgrade or sub_upgraded
 
-        elif isinstance(default, list) and key:
-            for v in default:
-                if v not in current:
-                    merged.append(v)
-                    sub_upgraded = True
-                    print("Added to config option %r: %s" % (str(key), str(v)))
-                    continue
+        # Lists are the user's own: a default entry they removed is not added back
         return sub_upgraded, merged
 
     upgraded, upgraded_settings = inner_upgrade(defaults, currents)

@@ -81,12 +81,47 @@ Added support to use Radarr and/or Sonarr as the file selector. This is most use
 
 When the `RADARR` or `SONARR` setting has the **enabled** option set to `true`, Plex Dupefinder will use the configured **url** and **api_key** to query Radarr or Sonarr for which file it has imported for a given movie or episode.
 
-If `AUTO_DELETE` is enabled, the file Radarr/Sonarr has on record is kept. If they have no file for a title, the standard scoring method is used.
+With `AUTO_DELETE` or `--auto`, the tracked file is kept and another copy is removed only when the tracked file is at least as good. Copies are compared in this order:
 
-If Radarr/Sonarr returns an error, nothing is removed for that title. If it is enabled but does not answer at startup, the run stops, unless it only does cleanup (`SKIP_OTHER_DUPES`) or `FIND_DUPLICATE_FILEPATHS_ONLY`, which do not use it.
+1. **Resolution**, from Plex.
+2. **Custom format score**, using the title's own quality profile, when the release group of both copies is known.
+3. **Source, bitrate within the same codec, and audio channels**, when scores tie or a group is unknown.
 
-If `AUTO_DELETE` is disabled, the file Radarr/Sonarr has on record is marked with a ⭐ and the "r" option selects it.
+A missing release group counts as unknown, not bad: the `No-RlsGroup` penalty is ignored. Groups in older names such as `[WEBDL-1080p, NTb].mkv` are recovered for scoring. This happens in memory only: no file is renamed, and nothing is changed in Radarr or Sonarr.
+
+Nothing is removed, and the title is marked for review, when:
+
+- Radarr/Sonarr returns an error, does not know the title, or tracks a file that is not among the copies
+- the untracked copy looks better (import it into Radarr/Sonarr first, or it may download the title again)
+- the evidence is mixed
+- runtimes differ, the files cover different episodes, or they may be one file reached by two paths
+- a removed copy has more than twice the bitrate of the kept one, or has surround sound while the kept one is stereo
+
+Without Radarr/Sonarr, the highest dupefinder score is kept. The last two checks still apply, and tied scores go to review. Radarr and Sonarr are optional, and off by default.
+
+If either is enabled but does not answer at startup, the run stops, unless it only does cleanup (`SKIP_OTHER_DUPES`) or `FIND_DUPLICATE_FILEPATHS_ONLY`, which do not use it.
+
+If `AUTO_DELETE` is disabled, the tracked file is marked with a ⭐ and the "r" option selects it.
+
+These limits and lists can be changed under `SCORING` > `CONFLICTS` in `config.json`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `ALWAYS_KEEP_TRACKED` | `false` | Always keep the file Radarr/Sonarr tracks, even if another copy looks better. Copies that may not be interchangeable (different runtimes or episodes, or possibly the same file) still go to review |
+| `UNTRACKED_USES_SCORE` | `false` | For titles Radarr/Sonarr has no file for, use the dupefinder score instead of review |
+| `REVIEW_BITRATE_RATIO` | `2` | Review if a removed copy has more than this many times the kept bitrate. `0` turns it off |
+| `REVIEW_SURROUND_LOSS` | `true` | Review if surround sound would be removed and stereo kept |
+| `RUNTIME_TOLERANCE_SECONDS`, `RUNTIME_TOLERANCE_PERCENT` | `60`, `3` | Review if runtimes differ by more than the larger of the two |
+| `BITRATE_MARGIN_PERCENT` | `25` | Smaller bitrate differences count as a tie |
+| `SOURCE_RANKS` | Remux > Bluray > WEB > HDTV > DVD/SDTV | Higher is better. Give two sources the same number to treat them as equal |
+| `UNKNOWN_GROUP_FORMATS` | `No-RlsGroup` | Your custom formats that only mean "no release group found" |
+| `PLACEHOLDER_GROUPS` | `Sonarr`, `Radarr`, `MIXED`, ... | Names that are not real release groups |
+| `RECOVER_BRACKET_GROUPS` | `true` | Read the group from names like `[WEBDL-1080p, NTb].mkv` |
 
 ## Upgrading
 
 - **Automatic setups stop deleting until you add `--delete`.** Before, `AUTO_DELETE` with `DRY_RUN` off was enough.
+- The first run adds the new settings to `config.json` and stops, so you can check them. Run it again to continue.
+- More titles go to review instead of being decided automatically, with or without Radarr/Sonarr. Among them are tied scores, copies with the same name and size, and copies with different runtimes.
+- If the file Radarr/Sonarr tracks is not the better copy, the title goes to review. Set `ALWAYS_KEEP_TRACKED` to `true` to keep the tracked file as before.
+- Titles Radarr/Sonarr has no file for now go to review. Set `UNTRACKED_USES_SCORE` to `true` to score them as before.
