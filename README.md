@@ -43,7 +43,7 @@ Click to enlarge.
 
 # Requirements
 
-1. Python 3.8+.
+1. Python 3.10+.
 
 1. Required Python modules (see below).
 
